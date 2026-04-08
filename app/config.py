@@ -15,7 +15,7 @@ class AppConfig:
     output_format: str = "mp4"
 
     # 多模型支持
-    default_model_mode: str = "hybrid"
+    default_model_mode: str = "yolo"
     default_yolo_model: str = "yolov8n.pt"
     yolo_model_candidates: List[str] = field(
         default_factory=lambda: ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolov8l.pt"]

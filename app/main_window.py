@@ -6,10 +6,9 @@ from pathlib import Path
 from typing import Optional
 
 import cv2
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtCore import QEvent, QTimer, Qt
 from PyQt5.QtGui import QImage, QKeySequence, QPixmap
 from PyQt5.QtWidgets import (
-    QAction,
     QApplication,
     QComboBox,
     QFileDialog,
@@ -18,14 +17,16 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QShortcut,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QStyle,
-    QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -148,6 +149,14 @@ class VideoSystemWindow(QMainWindow):
 
         self.last_status = "系统就绪"
         self.detect_enabled = True
+        self.playback_detect_enabled = False
+        self._user_is_dragging_slider = False
+        self._playback_controls_visible = True
+
+        self.playback_hover_hide_timer = QTimer(self)
+        self.playback_hover_hide_timer.setSingleShot(True)
+        self.playback_hover_hide_timer.setInterval(1200)
+        self.playback_hover_hide_timer.timeout.connect(self._hide_playback_controls_if_playing)
 
         self._last_live_pixmap: Optional[QPixmap] = None
         self._last_playback_pixmap: Optional[QPixmap] = None
@@ -164,9 +173,6 @@ class VideoSystemWindow(QMainWindow):
         self._update_action_states()
 
     def _build_ui(self) -> None:
-        self._build_menu()
-        self._build_toolbar()
-
         central = QWidget()
         self.setCentralWidget(central)
 
@@ -184,7 +190,7 @@ class VideoSystemWindow(QMainWindow):
         root_layout.addLayout(video_row, 1)
 
         live_video_container, self.live_label, self.live_fullscreen_btn = self._build_video_panel_with_corner_btn("实时画面")
-        playback_video_container, self.playback_label, self.playback_fullscreen_btn = self._build_video_panel_with_corner_btn("回放画面")
+        playback_video_container, self.playback_label, self.playback_fullscreen_btn = self._build_playback_video_panel()
         video_row.addWidget(live_video_container, 1)
         video_row.addWidget(playback_video_container, 1)
 
@@ -196,12 +202,10 @@ class VideoSystemWindow(QMainWindow):
         capture_content = self._build_capture_content()
         model_content = self._build_model_content()
         record_content = self._build_record_content()
-        playback_content = self._build_playback_content()
 
         controls_layout.addWidget(capture_content, 1)
         controls_layout.addWidget(model_content, 1)
         controls_layout.addWidget(record_content, 1)
-        controls_layout.addWidget(playback_content, 1)
 
         self.controls_section = CollapsibleSection("功能控制面板", controls_container, expanded=True)
         root_layout.addWidget(self.controls_section)
@@ -210,35 +214,18 @@ class VideoSystemWindow(QMainWindow):
         self.status_label.setObjectName("statusLabel")
         root_layout.addWidget(self.status_label)
 
+        self.playback_label.installEventFilter(self)
+        self.playback_overlay.installEventFilter(self)
+        self.playback_seek_slider.installEventFilter(self)
+        self.back_btn.installEventFilter(self)
+        self.play_pause_btn.installEventFilter(self)
+        self.forward_btn.installEventFilter(self)
+        self.open_video_btn.installEventFilter(self)
+
         self._connect_signals()
         self._apply_corner_icons()
         self._update_model_widgets_state()
-
-    def _build_menu(self) -> None:
-        menu = self.menuBar()
-        op_menu = menu.addMenu("快捷操作")
-        self.action_start_camera = QAction("启动摄像头", self)
-        self.action_stop_camera = QAction("停止摄像头", self)
-        self.action_open_video = QAction("打开视频", self)
-        self.action_toggle_detect = QAction("开/关检测", self)
-        op_menu.addAction(self.action_start_camera)
-        op_menu.addAction(self.action_stop_camera)
-        op_menu.addAction(self.action_open_video)
-        op_menu.addAction(self.action_toggle_detect)
-
-    def _build_toolbar(self) -> None:
-        bar = QToolBar("常用工具", self)
-        bar.setMovable(False)
-        bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.addToolBar(Qt.TopToolBarArea, bar)
-
-        self.tb_start = QAction("启动", self)
-        self.tb_stop = QAction("停止", self)
-        self.tb_open = QAction("打开视频", self)
-
-        bar.addAction(self.tb_start)
-        bar.addAction(self.tb_stop)
-        bar.addAction(self.tb_open)
+        self._set_playback_controls_visible(False)
 
     def _build_video_panel_with_corner_btn(self, label_text: str) -> tuple[QWidget, QLabel, QPushButton]:
         container = QWidget()
@@ -258,6 +245,82 @@ class VideoSystemWindow(QMainWindow):
 
         layout.addWidget(video_label, 0, 0)
         layout.addWidget(fullscreen_btn, 0, 0, alignment=Qt.AlignRight | Qt.AlignBottom)
+        return container, video_label, fullscreen_btn
+
+    def _build_playback_video_panel(self) -> tuple[QWidget, QLabel, QPushButton]:
+        container, video_label, fullscreen_btn = self._build_video_panel_with_corner_btn("回放画面")
+        layout = container.layout()
+
+        self.playback_overlay = QWidget()
+        self.playback_overlay.setObjectName("playbackOverlay")
+        overlay_layout = QVBoxLayout(self.playback_overlay)
+        overlay_layout.setContentsMargins(12, 6, 12, 8)
+        overlay_layout.setSpacing(6)
+
+        self.playback_progress_label = QLabel("00:00 / 00:00")
+        self.playback_progress_label.setObjectName("playbackProgressLabel")
+        self.playback_progress_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.playback_seek_slider = QSlider(Qt.Horizontal)
+        self.playback_seek_slider.setObjectName("playbackSeekSlider")
+        self.playback_seek_slider.setRange(0, 0)
+        self.playback_seek_slider.setSingleStep(1)
+        self.playback_seek_slider.setPageStep(10)
+
+        controls_row = QHBoxLayout()
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        controls_row.setSpacing(10)
+        controls_row.setAlignment(Qt.AlignCenter)
+
+        self.back_btn = QToolButton()
+        self.back_btn.setObjectName("playbackIconBtn")
+        self.back_btn.setToolTip("快退10秒")
+
+        self.play_pause_btn = QToolButton()
+        self.play_pause_btn.setObjectName("playbackIconBtn")
+        self.play_pause_btn.setToolTip("播放/暂停")
+
+        self.forward_btn = QToolButton()
+        self.forward_btn.setObjectName("playbackIconBtn")
+        self.forward_btn.setToolTip("快进10秒")
+
+        self.playback_detect_btn = QToolButton()
+        self.playback_detect_btn.setObjectName("playbackAuxBtn")
+        self.playback_detect_btn.setCheckable(True)
+        self.playback_detect_btn.setToolTip("回放启用")
+
+        self.open_video_btn = QToolButton()
+        self.open_video_btn.setObjectName("playbackAuxBtn")
+        self.open_video_btn.setToolTip("打开视频")
+
+        self.export_detected_btn = QToolButton()
+        self.export_detected_btn.setObjectName("playbackAuxBtn")
+        self.export_detected_btn.setToolTip("导出检测结果视频")
+
+        self.stop_playback_icon_btn = QToolButton(container)
+        self.stop_playback_icon_btn.setObjectName("playbackCloseBtn")
+        self.stop_playback_icon_btn.setToolTip("结束回放")
+        self.stop_playback_icon_btn.setText("✕")
+        self.stop_playback_icon_btn.setVisible(False)
+
+        controls_row.addWidget(self.playback_detect_btn)
+        controls_row.addWidget(self.back_btn)
+        controls_row.addWidget(self.play_pause_btn)
+        controls_row.addWidget(self.forward_btn)
+        controls_row.addWidget(self.open_video_btn)
+        controls_row.addWidget(self.export_detected_btn)
+
+        overlay_layout.addWidget(self.playback_progress_label)
+        overlay_layout.addWidget(self.playback_seek_slider)
+        overlay_layout.addLayout(controls_row)
+
+        self.big_play_btn = QToolButton(container)
+        self.big_play_btn.setObjectName("playbackBigPlayBtn")
+        self.big_play_btn.setToolTip("播放")
+
+        layout.addWidget(self.playback_overlay, 0, 0, alignment=Qt.AlignBottom)
+        layout.addWidget(self.big_play_btn, 0, 0, alignment=Qt.AlignCenter)
+        layout.addWidget(self.stop_playback_icon_btn, 0, 0, alignment=Qt.AlignTop | Qt.AlignRight)
         return container, video_label, fullscreen_btn
 
     def _build_capture_content(self) -> QWidget:
@@ -285,11 +348,18 @@ class VideoSystemWindow(QMainWindow):
         camera_btn_layout.addWidget(self.start_btn, 1)
         camera_btn_layout.addWidget(self.stop_btn, 1)
 
-        lay.addWidget(QLabel("摄像头"), 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        camera_label = QLabel("摄像头")
+        camera_label.setObjectName("formLabel")
+        resolution_label = QLabel("分辨率")
+        resolution_label.setObjectName("formLabel")
+        fps_label = QLabel("FPS")
+        fps_label.setObjectName("formLabel")
+
+        lay.addWidget(camera_label, 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.camera_combo, 0, 1)
-        lay.addWidget(QLabel("分辨率"), 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(resolution_label, 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.resolution_combo, 1, 1)
-        lay.addWidget(QLabel("FPS"), 2, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(fps_label, 2, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.fps_combo, 2, 1)
         lay.addWidget(camera_btn_row, 3, 0, 1, 2)
         lay.addWidget(self.detect_btn, 4, 0, 1, 2)
@@ -313,9 +383,14 @@ class VideoSystemWindow(QMainWindow):
         self.yolo_model_combo.setCurrentText(self.config.default_yolo_model)
         self.apply_model_btn = QPushButton("应用模型")
 
-        lay.addWidget(QLabel("算法模式"), 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        model_mode_label = QLabel("算法模式")
+        model_mode_label.setObjectName("formLabel")
+        yolo_version_label = QLabel("YOLO版本")
+        yolo_version_label.setObjectName("formLabel")
+
+        lay.addWidget(model_mode_label, 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.model_mode_combo, 0, 1)
-        lay.addWidget(QLabel("YOLO版本"), 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(yolo_version_label, 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.yolo_model_combo, 1, 1)
         lay.addWidget(self.apply_model_btn, 2, 0, 1, 2)
         lay.setColumnStretch(0, 1)
@@ -335,6 +410,9 @@ class VideoSystemWindow(QMainWindow):
         self.interval_spin.setValue(self.config.recording_interval_minutes)
         self.format_combo = QComboBox()
         self.format_combo.addItems(["mp4", "avi"])
+        self.record_prefix_input = QLineEdit()
+        self.record_prefix_input.setPlaceholderText("例如: video")
+        self.record_prefix_input.setText("video")
 
         self.rec_start_btn = QPushButton("开始录制")
         self.rec_stop_btn = QPushButton("停止录制")
@@ -347,33 +425,23 @@ class VideoSystemWindow(QMainWindow):
         record_btn_layout.addWidget(self.rec_start_btn, 1)
         record_btn_layout.addWidget(self.rec_stop_btn, 1)
 
-        lay.addWidget(QLabel("分段(分钟)"), 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        segment_label = QLabel("分段(分钟)")
+        segment_label.setObjectName("formLabel")
+        format_label = QLabel("格式")
+        format_label.setObjectName("formLabel")
+        prefix_label = QLabel("文件前缀")
+        prefix_label.setObjectName("formLabel")
+
+        lay.addWidget(segment_label, 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.interval_spin, 0, 1)
-        lay.addWidget(QLabel("格式"), 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(format_label, 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.format_combo, 1, 1)
-        lay.addWidget(record_btn_row, 2, 0, 1, 2)
-        lay.addWidget(self.convert_btn, 3, 0, 1, 2)
+        lay.addWidget(prefix_label, 2, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.record_prefix_input, 2, 1)
+        lay.addWidget(record_btn_row, 3, 0, 1, 2)
+        lay.addWidget(self.convert_btn, 4, 0, 1, 2)
         lay.setColumnStretch(0, 1)
         lay.setColumnStretch(1, 2)
-        return w
-
-    def _build_playback_content(self) -> QWidget:
-        w = QGroupBox("回放控制")
-        w.setObjectName("controlCard")
-        lay = QGridLayout(w)
-        lay.setContentsMargins(12, 14, 12, 12)
-        lay.setHorizontalSpacing(10)
-        lay.setVerticalSpacing(10)
-
-        self.open_video_btn = QPushButton("打开视频")
-        self.pause_btn = QPushButton("暂停/继续")
-        self.stop_playback_btn = QPushButton("停止回放")
-
-        lay.addWidget(self.open_video_btn, 0, 0, 1, 2)
-        lay.addWidget(self.pause_btn, 1, 0)
-        lay.addWidget(self.stop_playback_btn, 1, 1)
-        lay.setColumnStretch(0, 1)
-        lay.setColumnStretch(1, 1)
         return w
 
     def _connect_signals(self) -> None:
@@ -388,25 +456,31 @@ class VideoSystemWindow(QMainWindow):
         self.convert_btn.clicked.connect(self.convert_video)
 
         self.open_video_btn.clicked.connect(self.open_video)
-        self.pause_btn.clicked.connect(self.pause_video)
-        self.stop_playback_btn.clicked.connect(self.stop_playback)
+        self.stop_playback_icon_btn.clicked.connect(self.stop_playback)
+        self.playback_seek_slider.sliderPressed.connect(self.on_seek_slider_pressed)
+        self.playback_seek_slider.sliderReleased.connect(self.seek_playback_from_slider)
+        self.back_btn.clicked.connect(lambda: self.seek_playback_relative(-10))
+        self.play_pause_btn.clicked.connect(self.pause_video)
+        self.forward_btn.clicked.connect(lambda: self.seek_playback_relative(10))
+        self.playback_detect_btn.toggled.connect(self.toggle_playback_detection)
+        self.big_play_btn.clicked.connect(self.pause_video)
+        self.export_detected_btn.clicked.connect(self.export_detected_video)
 
         self.live_fullscreen_btn.clicked.connect(self.show_live_fullscreen)
         self.playback_fullscreen_btn.clicked.connect(self.show_playback_fullscreen)
 
-        self.action_start_camera.triggered.connect(self.start_camera)
-        self.action_stop_camera.triggered.connect(self.stop_camera)
-        self.action_open_video.triggered.connect(self.open_video)
-        self.action_toggle_detect.triggered.connect(self.toggle_detection)
-
-        self.tb_start.triggered.connect(self.start_camera)
-        self.tb_stop.triggered.connect(self.stop_camera)
-        self.tb_open.triggered.connect(self.open_video)
 
     def _apply_corner_icons(self) -> None:
-        icon = self.style().standardIcon(QStyle.SP_TitleBarMaxButton)
-        self.live_fullscreen_btn.setIcon(icon)
-        self.playback_fullscreen_btn.setIcon(icon)
+        max_icon = self.style().standardIcon(QStyle.SP_TitleBarMaxButton)
+        self.live_fullscreen_btn.setIcon(max_icon)
+        self.playback_fullscreen_btn.setIcon(max_icon)
+
+        self.back_btn.setText("⏪")
+        self.forward_btn.setText("⏩")
+        self.open_video_btn.setText("⤴")
+        self.export_detected_btn.setText("⬇")
+        self.playback_detect_btn.setText("测")
+        self._update_playback_visual_state()
 
     def _apply_styles(self) -> None:
         self.setStyleSheet(
@@ -415,6 +489,7 @@ class VideoSystemWindow(QMainWindow):
             QMainWindow { background-color: #0a0f1a; }
             QLabel#titleLabel { color: #f8fbff; font-size: 22px; font-weight: 700; }
             QLabel#videoPanel { background-color: #0e1628; color: #8ea0b9; border: 1px solid #23324a; border-radius: 12px; padding: 8px; }
+            QLabel#videoPanel:hover { border: 1px solid #3d5f8d; }
 
             QWidget#controlSection { margin-top: 2px; }
             QFrame#sectionHeader {
@@ -422,18 +497,19 @@ class VideoSystemWindow(QMainWindow):
                 border: none;
             }
             QFrame#sectionHeaderLine {
-                background-color: #2b4368;
-                border-radius: 1px;
+                background: transparent;
+                border: none;
+                border-top: 2px solid #2b4368;
                 min-height: 2px;
                 max-height: 2px;
             }
             QToolButton#sectionToggle {
-                background-color: transparent;
+                background: transparent;
                 border: none;
                 padding: 4px 10px;
-                font-size: 14px;
-                font-weight: 700;
-                color: #cfe1ff;
+                font-size: 18px;
+                font-weight: 800;
+                color: #eaf2ff;
             }
             QToolButton#sectionToggle:hover { color: #eef4ff; }
 
@@ -457,6 +533,7 @@ class VideoSystemWindow(QMainWindow):
             }
 
             QLabel { color: #d9e4f3; font-size: 12px; font-weight: 600; }
+            QLabel#formLabel { font-size: 15px; font-weight: 700; color: #e7f0ff; }
             QPushButton {
                 background-color: #2a5fd8; color: #f1f6ff; border: 1px solid #3b6fdf;
                 border-radius: 8px; padding: 7px 10px; font-weight: 600; min-height: 30px;
@@ -464,8 +541,109 @@ class VideoSystemWindow(QMainWindow):
             QPushButton:hover { background-color: #3a70e8; border-color: #4c81ee; }
             QPushButton:pressed { background-color: #1f4fb9; border-color: #2f60c6; }
             QPushButton#cornerFullscreenBtn { min-height: 0px; background-color: rgba(10, 18, 32, 220); border: 1px solid #4b607f; border-radius: 6px; padding: 0; }
+            QWidget#playbackOverlay {
+                background: transparent;
+                border: none;
+            }
+            QLabel#playbackProgressLabel {
+                color: #f8fbff;
+                font-size: 12px;
+                font-weight: 700;
+                background-color: rgba(10, 16, 28, 185);
+                border: 1px solid rgba(140, 170, 210, 170);
+                border-radius: 6px;
+                padding: 2px 8px;
+            }
+            QSlider#playbackSeekSlider {
+                background: transparent;
+            }
+            QSlider#playbackSeekSlider::groove:horizontal {
+                height: 6px;
+                border-radius: 3px;
+                background: rgba(235, 242, 255, 165);
+            }
+            QSlider#playbackSeekSlider::sub-page:horizontal {
+                background: #5a9dff;
+                border-radius: 3px;
+            }
+            QSlider#playbackSeekSlider::add-page:horizontal {
+                background: rgba(255, 255, 255, 110);
+                border-radius: 3px;
+            }
+            QSlider#playbackSeekSlider::handle:horizontal {
+                background: #ffffff;
+                border: 1px solid #3f6fad;
+                width: 14px;
+                margin: -6px 0;
+                border-radius: 7px;
+            }
+            QToolButton#playbackIconBtn {
+                background-color: rgba(255, 255, 255, 25);
+                border: 1px solid rgba(255, 255, 255, 210);
+                border-radius: 16px;
+                min-width: 32px;
+                min-height: 32px;
+                max-width: 32px;
+                max-height: 32px;
+                padding: 0;
+                color: #ffffff;
+            }
+            QToolButton#playbackIconBtn:hover { background-color: rgba(255, 255, 255, 60); border-color: #ffffff; }
+            QToolButton#playbackAuxBtn {
+                background: transparent;
+                border: 1px solid rgba(255, 255, 255, 180);
+                border-radius: 14px;
+                min-width: 28px;
+                min-height: 28px;
+                max-width: 28px;
+                max-height: 28px;
+                padding: 0;
+                color: #ffffff;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QToolButton#playbackAuxBtn:hover {
+                background-color: rgba(255, 255, 255, 35);
+                border-color: #ffffff;
+            }
+            QToolTip {
+                background-color: #000000;
+                color: #ffffff;
+                border: 1px solid #2a2a2a;
+                padding: 4px 6px;
+            }
+            QToolButton#playbackCloseBtn {
+                background: transparent;
+                border: none;
+                color: #ffffff;
+                font-size: 18px;
+                font-weight: 700;
+                min-width: 24px;
+                min-height: 24px;
+                max-width: 24px;
+                max-height: 24px;
+                padding: 0;
+            }
+            QToolButton#playbackCloseBtn:hover {
+                background-color: rgba(255, 255, 255, 45);
+                border-radius: 12px;
+            }
+            QToolButton#playbackBigPlayBtn {
+                background-color: rgba(6, 10, 18, 185);
+                border: 2px solid rgba(230, 242, 255, 220);
+                border-radius: 28px;
+                min-width: 56px;
+                min-height: 56px;
+                max-width: 56px;
+                max-height: 56px;
+                padding: 0;
+            }
+            QToolButton#playbackBigPlayBtn:hover {
+                background-color: rgba(28, 44, 72, 225);
+                border-color: #ffffff;
+            }
 
-            QComboBox, QSpinBox {
+            QComboBox, QSpinBox, QLineEdit {
                 background-color: #d8dee9; color: #1c2431; border: 1px solid #5e6f87;
                 border-radius: 7px; padding: 6px 8px; min-height: 26px; selection-background-color: #7ca8ff;
             }
@@ -477,15 +655,35 @@ class VideoSystemWindow(QMainWindow):
                 border: 1px solid #6b7f9c;
             }
             QLabel#statusLabel { color: #9ec3ff; font-size: 12px; background-color: #0d1525; border: 1px solid #24354d; border-radius: 8px; padding: 7px 10px; }
-            QMenuBar { background-color: #0e1628; color: #e6edf7; border-bottom: 1px solid #1e2c42; }
-            QMenuBar::item:selected { background-color: #1c2a40; border-radius: 4px; }
-            QMenu { background-color: #0f1727; color: #e6edf7; border: 1px solid #2a3b56; }
-            QMenu::item:selected { background-color: #21324d; }
-            QToolBar { background-color: #0e1628; border: none; spacing: 6px; padding: 4px 6px; }
-            QToolButton { color: #eaf1ff; background-color: #162237; border: 1px solid #273b58; border-radius: 7px; padding: 6px 10px; margin-right: 4px; font-weight: 600; }
-            QToolButton:hover { background-color: #21314a; border-color: #355075; }
             """
         )
+
+    @staticmethod
+    def _format_seconds(total_seconds: int) -> str:
+        total_seconds = max(0, int(total_seconds))
+        mm, ss = divmod(total_seconds, 60)
+        hh, mm = divmod(mm, 60)
+        if hh > 0:
+            return f"{hh:02d}:{mm:02d}:{ss:02d}"
+        return f"{mm:02d}:{ss:02d}"
+
+    def _set_playback_controls_visible(self, visible: bool) -> None:
+        if self._playback_controls_visible == visible:
+            return
+        self._playback_controls_visible = visible
+        self.playback_overlay.setVisible(visible)
+
+    def _update_big_play_button_visibility(self) -> None:
+        has_playback = self.playback_service.cap is not None
+        paused = self.playback_service.paused if has_playback else True
+        should_show = has_playback and paused
+        self.big_play_btn.setVisible(should_show)
+
+    def _update_playback_visual_state(self) -> None:
+        paused = self.playback_service.paused if self.playback_service.cap is not None else True
+        self.play_pause_btn.setText("▶" if paused else "⏸")
+        self.big_play_btn.setText("▶")
+        self._update_big_play_button_visibility()
 
     def _set_status(self, message: str) -> None:
         self.last_status = message
@@ -503,19 +701,16 @@ class VideoSystemWindow(QMainWindow):
         self.rec_stop_btn.setEnabled(is_live_active and self.recorder.is_recording)
 
         self.open_video_btn.setEnabled(not is_live_active)
-        self.pause_btn.setEnabled(has_playback)
-        self.stop_playback_btn.setEnabled(has_playback)
+        self.stop_playback_icon_btn.setEnabled(has_playback)
+        self.playback_seek_slider.setEnabled(has_playback)
+        self.back_btn.setEnabled(has_playback)
+        self.play_pause_btn.setEnabled(has_playback)
+        self.forward_btn.setEnabled(has_playback)
+        self.playback_detect_btn.setEnabled(has_playback)
+        self.big_play_btn.setEnabled(has_playback)
+        self.export_detected_btn.setEnabled(True)
         self.playback_fullscreen_btn.setEnabled(self._last_playback_pixmap is not None)
         self.live_fullscreen_btn.setEnabled(self._last_live_pixmap is not None)
-
-        self.action_start_camera.setEnabled(not is_live_active)
-        self.action_stop_camera.setEnabled(is_live_active)
-        self.action_open_video.setEnabled(not is_live_active)
-        self.action_toggle_detect.setEnabled(is_live_active)
-
-        self.tb_start.setEnabled(not is_live_active)
-        self.tb_stop.setEnabled(is_live_active)
-        self.tb_open.setEnabled(not is_live_active)
 
         _ = is_playback_active
 
@@ -583,6 +778,38 @@ class VideoSystemWindow(QMainWindow):
         super().resizeEvent(event)
         self._refresh_video_panels()
 
+    def _schedule_playback_controls_hide(self) -> None:
+        if self.playback_service.cap is None or self.playback_service.paused:
+            return
+        self.playback_hover_hide_timer.start()
+
+    def _hide_playback_controls_if_playing(self) -> None:
+        if self.playback_service.cap is not None and not self.playback_service.paused:
+            self._set_playback_controls_visible(False)
+
+    def eventFilter(self, obj, event) -> bool:
+        hover_widgets = {
+            self.playback_label,
+            self.playback_overlay,
+            self.playback_seek_slider,
+            self.back_btn,
+            self.play_pause_btn,
+            self.forward_btn,
+            self.playback_detect_btn,
+            self.open_video_btn,
+            self.export_detected_btn,
+            self.stop_playback_icon_btn,
+        }
+        if obj in hover_widgets:
+            if event.type() in {QEvent.Enter, QEvent.MouseMove}:
+                self.playback_hover_hide_timer.stop()
+                self._set_playback_controls_visible(True)
+                return False
+            if event.type() == QEvent.Leave:
+                self._schedule_playback_controls_hide()
+                return False
+        return super().eventFilter(obj, event)
+
     def show_live_fullscreen(self) -> None:
         if self._last_live_pixmap is None:
             QMessageBox.information(self, "提示", "当前无实时画面可全屏显示")
@@ -645,10 +872,14 @@ class VideoSystemWindow(QMainWindow):
         if not (self.timer.isActive() and self.capture_service is not None):
             self._set_status("请先启动摄像头后再开始录制")
             return
+
+        self.recorder.prefix = self.record_prefix_input.text().strip() or "video"
         self.recorder.interval_minutes = self.interval_spin.value()
         self.recorder.format = self.format_combo.currentText()
         self.recorder.start()
-        self._set_status(f"开始录制，分段={self.recorder.interval_minutes}分钟，格式={self.recorder.format}")
+        self._set_status(
+            f"开始录制，分段={self.recorder.interval_minutes}分钟，格式={self.recorder.format}"
+        )
         self._update_action_states()
 
     def stop_recording(self) -> None:
@@ -693,7 +924,17 @@ class VideoSystemWindow(QMainWindow):
             QMessageBox.critical(self, "错误", str(e))
             return
 
+        duration_seconds = self.playback_service.get_duration_seconds()
+        self.playback_seek_slider.setRange(0, max(0, duration_seconds))
+        self.playback_seek_slider.setValue(0)
+        self.playback_progress_label.setText(f"{self._format_seconds(0)} / {self._format_seconds(duration_seconds)}")
+        self.stop_playback_icon_btn.setVisible(True)
+        self.playback_hover_hide_timer.stop()
+        self._set_playback_controls_visible(True)
+        self._update_playback_visual_state()
+
         self.playback_timer.start(33)
+        self._schedule_playback_controls_hide()
         self._set_status(f"开始回放: {file_path}")
         self._update_action_states()
 
@@ -702,6 +943,11 @@ class VideoSystemWindow(QMainWindow):
             self._set_status("请先打开视频")
             return
         paused = self.playback_service.toggle_pause()
+        self.playback_hover_hide_timer.stop()
+        self._set_playback_controls_visible(True)
+        if not paused:
+            self._schedule_playback_controls_hide()
+        self._update_playback_visual_state()
         self._set_status("回放已暂停" if paused else "回放继续")
 
     def stop_playback(self) -> None:
@@ -710,6 +956,15 @@ class VideoSystemWindow(QMainWindow):
         self._last_playback_pixmap = None
         self.playback_label.clear()
         self.playback_label.setText("回放画面")
+        self.playback_seek_slider.setRange(0, 0)
+        self.playback_seek_slider.setValue(0)
+        self.playback_progress_label.setText("00:00 / 00:00")
+        self.stop_playback_icon_btn.setVisible(False)
+        self.playback_detect_btn.setChecked(False)
+        self.playback_hover_hide_timer.stop()
+        self._set_playback_controls_visible(False)
+        self._update_playback_visual_state()
+        self._user_is_dragging_slider = False
         self._set_status("回放已停止")
         self._update_action_states()
 
@@ -717,11 +972,131 @@ class VideoSystemWindow(QMainWindow):
         ok, frame = self.playback_service.read_frame()
         if not ok:
             return
+
+        if self.playback_detect_enabled:
+            frame = self.detector.draw_detections(frame, self.detector.detect(frame))
+
+        current_seconds = self.playback_service.get_current_seconds()
+        duration_seconds = self.playback_service.get_duration_seconds()
+        if not self._user_is_dragging_slider:
+            self.playback_seek_slider.blockSignals(True)
+            self.playback_seek_slider.setValue(max(0, min(current_seconds, duration_seconds)))
+            self.playback_seek_slider.blockSignals(False)
+        self.playback_progress_label.setText(
+            f"{self._format_seconds(current_seconds)} / {self._format_seconds(duration_seconds)}"
+        )
+
         self._last_playback_pixmap = self._frame_to_pixmap(frame)
         self.playback_label.setPixmap(self._scale_for_label(self._last_playback_pixmap, self.playback_label))
         if self.playback_fullscreen_viewer.isVisible():
             self.playback_fullscreen_viewer.set_pixmap(self._last_playback_pixmap)
         self._update_action_states()
+
+    def seek_playback_relative(self, delta_seconds: int) -> None:
+        if self.playback_service.cap is None:
+            self._set_status("请先打开视频")
+            return
+        self.playback_service.seek_relative_seconds(delta_seconds)
+        current_seconds = self.playback_service.get_current_seconds()
+        duration_seconds = self.playback_service.get_duration_seconds()
+        self.playback_seek_slider.blockSignals(True)
+        self.playback_seek_slider.setValue(max(0, min(current_seconds, duration_seconds)))
+        self.playback_seek_slider.blockSignals(False)
+        self._set_status(f"已跳转 {delta_seconds:+d} 秒")
+
+    def on_seek_slider_pressed(self) -> None:
+        self._user_is_dragging_slider = True
+
+    def seek_playback_from_slider(self) -> None:
+        self._user_is_dragging_slider = False
+        if self.playback_service.cap is None:
+            self._set_status("请先打开视频")
+            return
+        target = self.playback_seek_slider.value()
+        self.playback_service.seek_seconds(target)
+        self._set_status(f"已跳转到 {target} 秒")
+
+    def toggle_playback_detection(self, enabled: bool) -> None:
+        self.playback_detect_enabled = enabled
+        self._set_status("回放检测已开启" if enabled else "回放检测已关闭")
+
+    def export_detected_video(self) -> None:
+        input_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择待检测导出视频",
+            str(self.config.output_dir),
+            "Video Files (*.mp4 *.avi *.mkv *.mov)",
+        )
+        if not input_path:
+            return
+
+        default_name = Path(input_path).stem + "_detected.mp4"
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存检测结果视频",
+            str(self.config.output_dir / default_name),
+            "MP4 Files (*.mp4);;AVI Files (*.avi)",
+        )
+        if not output_path:
+            return
+
+        cap = cv2.VideoCapture(input_path)
+        if not cap.isOpened():
+            QMessageBox.critical(self, "错误", f"无法打开视频文件: {input_path}")
+            return
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+        ext = Path(output_path).suffix.lower()
+        if ext == ".avi":
+            fourcc = cv2.VideoWriter_fourcc(*"XVID")
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+
+        writer = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+        if not writer.isOpened():
+            cap.release()
+            QMessageBox.critical(self, "错误", f"无法创建输出文件: {output_path}")
+            return
+
+        progress = QProgressDialog("正在导出检测结果...", "取消", 0, max(frame_count, 1), self)
+        progress.setWindowTitle("离线检测导出")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        processed = 0
+        cancelled = False
+        self._set_status("开始离线检测导出，请稍候...")
+
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            detected_frame = self.detector.draw_detections(frame, self.detector.detect(frame))
+            writer.write(detected_frame)
+
+            processed += 1
+            progress.setValue(min(processed, max(frame_count, 1)))
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                cancelled = True
+                break
+
+        progress.close()
+        cap.release()
+        writer.release()
+
+        if cancelled:
+            self._set_status("检测结果导出已取消")
+            QMessageBox.information(self, "提示", "检测结果导出已取消")
+            return
+
+        self._set_status(f"检测结果导出成功: {output_path}")
+        QMessageBox.information(self, "完成", f"检测结果导出成功:\n{output_path}")
 
     def convert_video(self) -> None:
         input_path, _ = QFileDialog.getOpenFileName(self, "选择待转换文件", str(self.config.output_dir), "Video Files (*.mp4 *.avi *.mkv *.mov)")
