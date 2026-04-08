@@ -39,10 +39,32 @@ python_video_stream_system/
 
 1. 安装 Python 3.10+。
 2. 安装 FFmpeg 并将其加入系统 PATH。
-3. 在项目目录执行：
+
+### 3.1 CPU 方案（通用）
 
 ```bash
 pip install -r requirements.txt
+```
+
+### 3.2 CUDA 方案（推荐，YOLO 更流畅）
+
+> 已验证设备示例：NVIDIA 驱动 CUDA 12.6，可直接使用 `cu124` 轮子（向下兼容）。
+
+```bash
+pip install -r requirements.cuda.txt
+```
+
+若你希望手动执行（等价命令）：
+
+```bash
+pip install --index-url https://download.pytorch.org/whl/cu124 --extra-index-url https://pypi.org/simple torch torchvision torchaudio
+pip install opencv-python>=4.9.0 PyQt5>=5.15.10 numpy>=1.26.0 ultralytics>=8.2.0 ffmpeg-python>=0.2.0
+```
+
+安装完成后可验证：
+
+```bash
+python -c "import torch; print('cuda available:', torch.cuda.is_available()); print('device:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
 ```
 
 ## 4. 启动方式

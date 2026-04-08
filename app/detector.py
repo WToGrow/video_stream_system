@@ -7,6 +7,11 @@ import cv2
 import numpy as np
 
 try:
+    import torch
+except Exception:
+    torch = None
+
+try:
     from ultralytics import YOLO
 except Exception:
     YOLO = None
@@ -39,11 +44,19 @@ class HybridDetector:
 
         self.vehicle_labels = {"car", "bus", "truck", "motorcycle"}
 
+        # 自动选择推理设备：优先 GPU
+        self.device = "cpu"
+        if torch is not None and torch.cuda.is_available():
+            self.device = "cuda:0"
+
         # 多模型缓存，避免切换时重复加载/下载
         self.yolo_models: Dict[str, object] = {}
         self.yolo_enabled = False
 
         self._load_yolo_if_needed(force=False)
+
+    def get_runtime_device(self) -> str:
+        return self.device
 
     def preload_yolo_models(self, model_names: List[str]) -> Dict[str, bool]:
         """启动时预加载/预下载模型，返回各模型加载结果。"""
@@ -62,7 +75,12 @@ class HybridDetector:
             return True
 
         try:
-            self.yolo_models[model_name] = YOLO(model_name)
+            model = YOLO(model_name)
+            try:
+                model.to(self.device)
+            except Exception:
+                pass
+            self.yolo_models[model_name] = model
             return True
         except Exception:
             return False
@@ -76,7 +94,7 @@ class HybridDetector:
 
         if self._uses_yolo(self.mode):
             if ok:
-                return True, f"已切换到模型: {self.mode} ({self.yolo_model_name})"
+                return True, f"已切换到模型: {self.mode} ({self.yolo_model_name})，设备: {self.device}"
             return (
                 False,
                 f"YOLO模型不可用（{self.yolo_model_name}），已降级为传统检测。",
@@ -129,7 +147,7 @@ class HybridDetector:
         if model is None:
             return detections
 
-        results = model(frame, verbose=False)
+        results = model(frame, verbose=False, device=self.device)
         for result in results:
             names: Dict[int, str] = result.names
             for box in result.boxes:
