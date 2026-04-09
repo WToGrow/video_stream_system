@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import sys
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -42,6 +44,11 @@ from .video_capture import CaptureSettings, VideoCaptureService
 
 
 class VideoSystemWindow(QMainWindow):
+    # Windows 设备变更消息：设备到达或移除。
+    WM_DEVICECHANGE = 0x0219
+    DBT_DEVICEARRIVAL = 0x8000
+    DBT_DEVICEREMOVECOMPLETE = 0x8004
+
     # 执行主窗口对应的界面或业务逻辑。
     # 执行对应功能逻辑。
     def __init__(self) -> None:
@@ -85,6 +92,11 @@ class VideoSystemWindow(QMainWindow):
         self.playback_hover_hide_timer.setSingleShot(True)
         self.playback_hover_hide_timer.setInterval(1200)
         self.playback_hover_hide_timer.timeout.connect(self._hide_playback_controls_if_playing)
+
+        self._camera_refresh_timer = QTimer(self)
+        self._camera_refresh_timer.setSingleShot(True)
+        self._camera_refresh_timer.setInterval(600)
+        self._camera_refresh_timer.timeout.connect(self._load_camera_list)
 
         self._last_live_pixmap: Optional[QPixmap] = None
         self._last_playback_pixmap: Optional[QPixmap] = None
@@ -388,6 +400,7 @@ class VideoSystemWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.start_btn.clicked.connect(self.start_camera)
         self.stop_btn.clicked.connect(self.stop_camera)
+        self.camera_combo.currentIndexChanged.connect(self.on_camera_selection_changed)
         self.detect_btn.clicked.connect(self.toggle_detection)
         self.apply_model_btn.clicked.connect(self.apply_model_selection)
         self.model_mode_combo.currentTextChanged.connect(self._update_model_widgets_state)
@@ -546,19 +559,34 @@ class VideoSystemWindow(QMainWindow):
         else:
             self._set_status("YOLO模型预加载失败，将使用传统算法，系统可继续运行")
 
+    def _can_read_camera(self, index: int) -> bool:
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(index)
+        if not cap.isOpened():
+            cap.release()
+            return False
+        ok, frame = cap.read()
+        cap.release()
+        return ok and frame is not None and getattr(frame, "size", 0) > 0
+
     def _load_camera_list(self) -> None:
+        current_data = self.camera_combo.currentData()
+        self.camera_combo.blockSignals(True)
         self.camera_combo.clear()
         available = []
         for i in range(5):
-            cap = cv2.VideoCapture(i)
-            if cap.isOpened():
+            if self._can_read_camera(i):
                 available.append(i)
-                cap.release()
         if not available:
             self.camera_combo.addItem("无可用摄像头", -1)
-            return
-        for idx in available:
-            self.camera_combo.addItem(f"Camera {idx}", idx)
+        else:
+            for idx in available:
+                self.camera_combo.addItem(f"Camera {idx}", idx)
+            if current_data in available:
+                self.camera_combo.setCurrentIndex(available.index(current_data))
+        self.camera_combo.blockSignals(False)
 
     def _frame_to_pixmap(self, frame) -> QPixmap:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -625,6 +653,17 @@ class VideoSystemWindow(QMainWindow):
                 return False
         return super().eventFilter(obj, event)
 
+    def nativeEvent(self, eventType, message):
+        if sys.platform.startswith("win") and eventType == "windows_generic_MSG":
+            msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+            if msg.message == self.WM_DEVICECHANGE and msg.wParam in {
+                self.DBT_DEVICEARRIVAL,
+                self.DBT_DEVICEREMOVECOMPLETE,
+            }:
+                if not self._camera_refresh_timer.isActive():
+                    self._camera_refresh_timer.start()
+        return super().nativeEvent(eventType, message)
+
     def show_live_fullscreen(self) -> None:
         if self._last_live_pixmap is None:
             QMessageBox.information(self, "提示", "当前无实时画面可全屏显示")
@@ -677,6 +716,18 @@ class VideoSystemWindow(QMainWindow):
         self._reset_live_video_metrics()
         self._set_status("摄像头已停止")
         self._update_action_states()
+
+    # 摄像头运行中切换下拉项时自动重连到新设备。
+    def on_camera_selection_changed(self) -> None:
+        if not (self.timer.isActive() and self.capture_service is not None):
+            return
+
+        was_recording = self.recorder.is_recording
+        self.stop_camera()
+        self.start_camera()
+        # 自动重新开始录像，不让录像中途断掉
+        if was_recording and self.capture_service is not None:
+            self.start_recording()
 
     def toggle_detection(self) -> None:
         if not (self.timer.isActive() and self.capture_service is not None):

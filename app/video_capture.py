@@ -20,13 +20,16 @@ class VideoCaptureService:
         self.settings = settings
         self.cap: Optional[cv2.VideoCapture] = None
 
-    # 打开摄像头，仅获取设备实时输出参数。
+    # 打开摄像头：优先 CAP_DSHOW，失败时自动回退到默认后端。
     def open(self) -> None:
-        # self.cap = cv2.VideoCapture(self.camera_index)
-        self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)# OpenCV 在 Windows 系统上专用的摄像头 / 视频读取 “后端驱动”
+        self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+        if not self.cap.isOpened():
+            self.cap.release()
+            self.cap = cv2.VideoCapture(self.camera_index)
         if not self.cap.isOpened():
             raise RuntimeError("无法打开摄像头，请检查设备或权限。")
-        # self._apply_settings() #使用可选参数打开摄像头，并应用分辨率与帧率设置。
+        # 可按需启用参数设置（分辨率/FPS）
+        # self._apply_settings()
 
     # 将采集参数写入到当前摄像头句柄。
     def _apply_settings(self) -> None:
