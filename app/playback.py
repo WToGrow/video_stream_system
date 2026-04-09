@@ -7,11 +7,13 @@ import cv2
 
 
 class PlaybackService:
+    # 初始化回放服务状态并准备视频句柄。
     def __init__(self) -> None:
         self.cap: Optional[cv2.VideoCapture] = None
         self.paused = False
         self._duration_seconds: float = 0.0
 
+    # 打开本地视频并计算总时长。
     def open(self, file_path: Path) -> None:
         self.release()
         self.cap = cv2.VideoCapture(str(file_path))
@@ -23,15 +25,18 @@ class PlaybackService:
         total_frames = self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         self._duration_seconds = float(total_frames / max(fps, 1))
 
+    # 切换回放暂停状态并返回当前状态。
     def toggle_pause(self) -> bool:
         self.paused = not self.paused
         return self.paused
 
+    # 读取下一帧回放画面。
     def read_frame(self):
         if not self.cap or self.paused:
             return False, None
         return self.cap.read()
 
+    # 跳转到指定秒数位置。
     def seek_seconds(self, seconds: int) -> None:
         if not self.cap:
             return
@@ -40,6 +45,7 @@ class PlaybackService:
         target_frame = int(target_seconds * fps)
         self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
 
+    # 按相对秒数进行快进或快退。
     def seek_relative_seconds(self, delta_seconds: int) -> None:
         if not self.cap:
             return
@@ -48,6 +54,7 @@ class PlaybackService:
         current_seconds = current_frame / max(fps, 1)
         self.seek_seconds(int(current_seconds + delta_seconds))
 
+    # 获取当前播放位置（秒）。
     def get_current_seconds(self) -> int:
         if not self.cap:
             return 0
@@ -55,9 +62,11 @@ class PlaybackService:
         current_frame = self.cap.get(cv2.CAP_PROP_POS_FRAMES) or 0
         return int(current_frame / max(fps, 1))
 
+    # 获取视频总时长（秒）。
     def get_duration_seconds(self) -> int:
         return int(self._duration_seconds)
 
+    # 释放回放资源并重置状态。
     def release(self) -> None:
         if self.cap:
             self.cap.release()

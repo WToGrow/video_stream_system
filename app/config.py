@@ -11,6 +11,7 @@ class AppConfig:
     default_height: int = 720
     default_fps: int = 30
     output_dir: Path = Path("outputs")
+    yolo_dir: Path = Path("yolo")
     recording_interval_minutes: int = 1
     output_format: str = "mp4"
 
@@ -21,5 +22,7 @@ class AppConfig:
         default_factory=lambda: ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolov8l.pt"]
     )
 
+    # 创建运行所需的输出与模型目录。
     def ensure_dirs(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.yolo_dir.mkdir(parents=True, exist_ok=True)

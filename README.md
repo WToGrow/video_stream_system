@@ -1,6 +1,6 @@
 # Python 视频流采集与处理系统
 
-基于 Python + OpenCV + PyQt5 + YOLOv8 的完整实训项目，支持摄像头采集、实时显示、定时分段存储、分辨率/FPS 调整、视频回放、格式转换，以及基础目标检测（人脸/行人/车辆）。
+基于 Python + OpenCV + PyQt5 + YOLOv8 的视频流采集与处理实训项目。系统采用“界面层 + 业务服务层”结构，支持摄像头采集、实时显示、定时分段存储、分辨率/FPS 调整、视频回放、格式转换，以及多算法目标检测（人脸/行人/车辆）。
 
 ## 1. 功能清单
 
@@ -29,7 +29,11 @@ python_video_stream_system/
 │  ├─ playback.py         # 本地回放
 │  ├─ converter.py        # 视频格式转换
 │  ├─ detector.py         # 人脸/行人/车辆检测
+│  ├─ ui_components.py    # 可复用界面组件
+│  ├─ styles.py           # 主窗口样式表
 │  └─ main_window.py      # PyQt5 主界面
+├─ outputs/               # 系统运行时自动构建，保存录制的视频和格式转换文件
+├─ video/                 # 存放测试视频
 ├─ main.py                # 程序入口
 ├─ requirements.txt       # Python 依赖
 └─ README.md
@@ -37,30 +41,18 @@ python_video_stream_system/
 
 ## 3. 环境准备（Windows）
 
+### 3.1. 依赖包安装
 1. 安装 Python 3.10+。
 2. 安装 FFmpeg 并将其加入系统 PATH。
 
-### 3.1 CPU 方案（通用）
+说明：如果使用cpu运行，删除requirement.txt文件中的开始两行即可
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3.2 CUDA 方案（推荐，YOLO 更流畅）
 
-> 已验证设备示例：NVIDIA 驱动 CUDA 12.6，可直接使用 `cu124` 轮子（向下兼容）。
-
-```bash
-pip install -r requirements.cuda.txt
-```
-
-若你希望手动执行（等价命令）：
-
-```bash
-pip install --index-url https://download.pytorch.org/whl/cu124 --extra-index-url https://pypi.org/simple torch torchvision torchaudio
-pip install opencv-python>=4.9.0 PyQt5>=5.15.10 numpy>=1.26.0 ultralytics>=8.2.0 ffmpeg-python>=0.2.0
-```
-
+### 3.2. 验证gpu（若使用gpu运行模型）
 安装完成后可验证：
 
 ```bash
@@ -76,16 +68,16 @@ python main.py
 ## 5. 使用说明
 
 1. 在“采集与参数”区域选择摄像头、分辨率和 FPS，点击“启动摄像头”。
-2. 点击“关闭检测/开启检测”可切换实时检测。
+2. 点击“关闭检测/开启检测”可切换实时检测（默认启动时开启）。
 3. 在“录制与转换”区域配置录制格式和分段间隔，点击“开始录制”。
 4. 点击“停止录制”可结束写盘。
 5. 点击“格式转换”选择输入和输出文件进行转码。
-6. 在“视频回放”区域点击“打开视频”，可进行暂停/继续和停止。
+6. 在“视频回放”区域点击“打开视频”，可进行暂停、继续、停止和视频检测。
 
 ## 6. 检测能力说明
 
-- 人脸检测：OpenCV Haar Cascade（无需额外模型）
-- 行人检测：OpenCV HOG + SVM（CPU可运行）
+- 人脸检测：OpenCV Haar Cascade（
+- 行人检测：OpenCV HOG + SVM
 - YOLOv8：用于补充车辆/行人检测，若模型加载失败会自动降级，不影响程序启动
 
 ## 7. 可扩展建议
@@ -97,6 +89,6 @@ python main.py
 
 ## 8. 注意事项
 
-- 首次使用 YOLOv8 可能会下载模型文件，需要联网。
+- 首次使用 YOLOv8 若本地无模型会自动下载；模型统一存放在项目根目录 `yolo/` 下。
 - 如果摄像头无法打开，请确认系统权限和设备占用状态。
 - 若格式转换失败，请检查 FFmpeg 是否可用（命令行 `ffmpeg -version`）。

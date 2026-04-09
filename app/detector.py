@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -32,9 +33,17 @@ class HybridDetector:
     - hybrid：classic_all + yolo
     """
 
-    def __init__(self, yolo_model_name: str = "yolov8n.pt", mode: str = "hybrid") -> None:
+    # 执行检测器相关功能逻辑。
+    def __init__(
+        self,
+        yolo_model_name: str = "yolov8n.pt",
+        mode: str = "yolo",
+        yolo_dir: Path | str = Path("yolo"),
+    ) -> None:
         self.yolo_model_name = yolo_model_name
         self.mode = mode
+        self.yolo_dir = Path(yolo_dir)
+        self.yolo_dir.mkdir(parents=True, exist_ok=True)
 
         self.face_cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -68,14 +77,50 @@ class HybridDetector:
             results[name] = self._load_specific_yolo_model(name)
         return results
 
+    def _resolve_model_path(self, model_name: str) -> Path:
+        return self.yolo_dir / model_name
+
     def _load_specific_yolo_model(self, model_name: str) -> bool:
         if YOLO is None:
             return False
         if model_name in self.yolo_models:
             return True
 
+        model_path = self._resolve_model_path(model_name)
+
+        # 1) 优先从 yolo/ 下加载
+        if model_path.exists():
+            try:
+                model = YOLO(str(model_path))
+                try:
+                    model.to(self.device)
+                except Exception:
+                    pass
+                self.yolo_models[model_name] = model
+                return True
+            except Exception:
+                return False
+
+        # 2) 本地不存在时，触发官方下载
+        #    说明：传入标准模型名（如 yolov8n.pt）会由 ultralytics 自动下载。
         try:
-            model = YOLO(model_name)
+            downloaded_model = YOLO(model_name)
+
+            # 获取实际下载路径
+            downloaded_path: Optional[Path] = None
+            candidate = getattr(downloaded_model, "ckpt_path", None)
+            if candidate:
+                downloaded_path = Path(str(candidate))
+
+            # 若可定位下载源文件，则复制到 yolo/ 目录，确保后续统一从 yolo/ 加载
+            if downloaded_path is not None and downloaded_path.exists():
+                model_path.write_bytes(downloaded_path.read_bytes())
+            elif Path(model_name).exists():
+                model_path.write_bytes(Path(model_name).read_bytes())
+
+            # 统一使用 yolo/ 路径重新加载
+            final_load_path = model_path if model_path.exists() else Path(model_name)
+            model = YOLO(str(final_load_path))
             try:
                 model.to(self.device)
             except Exception:
@@ -94,7 +139,9 @@ class HybridDetector:
 
         if self._uses_yolo(self.mode):
             if ok:
-                return True, f"已切换到模型: {self.mode} ({self.yolo_model_name})，设备: {self.device}"
+                local_path = self._resolve_model_path(self.yolo_model_name)
+                used_path = str(local_path) if local_path.exists() else self.yolo_model_name
+                return True, f"已切换到模型: {self.mode} ({used_path})，设备: {self.device}"
             return (
                 False,
                 f"YOLO模型不可用（{self.yolo_model_name}），已降级为传统检测。",
