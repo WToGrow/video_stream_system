@@ -15,8 +15,12 @@
 - 视频智能分析
   - 人脸检测（Haar Cascade）
   - 行人检测（HOG + SVM）
-  - 车辆/行人检测（YOLOv8，自动降级容错）
-
+  - 车辆/行人检测（YOLOv8）
+- 多模式选择
+  - classic_all（全传统算法）：Haar cascade + HOG + SVM 组合
+  - haar_face（仅人脸）：仅启用 Haar 级联分类器，专门检测正脸。
+  - hog_person（仅行人）：仅启用 HOG 特征 + SVM，专门检测全身行人。
+  
 ## 2. 项目结构
 
 ```text

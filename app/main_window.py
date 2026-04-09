@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 import cv2
@@ -42,6 +43,7 @@ from .video_capture import CaptureSettings, VideoCaptureService
 
 class VideoSystemWindow(QMainWindow):
     # 执行主窗口对应的界面或业务逻辑。
+    # 执行对应功能逻辑。
     def __init__(self) -> None:
         super().__init__()
         self.config = AppConfig()
@@ -68,6 +70,14 @@ class VideoSystemWindow(QMainWindow):
         self.last_status = "系统就绪"
         self.detect_enabled = True
         self.playback_detect_enabled = False
+
+        self._target_width, self._target_height = map(int, self.resolution_combo.currentText().split("x")) if hasattr(self, "resolution_combo") else (1280, 720)
+        self._target_fps = int(self.fps_combo.currentText()) if hasattr(self, "fps_combo") else 30
+        self._live_width: Optional[int] = None
+        self._live_height: Optional[int] = None
+        self._live_fps: Optional[float] = None
+        self._fps_last_tick = perf_counter()
+        self._fps_frame_count = 0
         self._user_is_dragging_slider = False
         self._playback_controls_visible = True
 
@@ -128,9 +138,17 @@ class VideoSystemWindow(QMainWindow):
         self.controls_section = CollapsibleSection("功能控制面板", controls_container, expanded=True)
         root_layout.addWidget(self.controls_section)
 
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 0, 0, 0)
+        footer_row.setSpacing(8)
+
         self.status_label = QLabel(self.last_status)
         self.status_label.setObjectName("statusLabel")
-        root_layout.addWidget(self.status_label)
+        self.status_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        footer_row.addWidget(self.status_label, 1)
+        footer_row.addStretch(1)
+        root_layout.addLayout(footer_row)
 
         self.playback_label.installEventFilter(self)
         self.playback_overlay.installEventFilter(self)
@@ -144,6 +162,7 @@ class VideoSystemWindow(QMainWindow):
         self._apply_corner_icons()
         self._update_model_widgets_state()
         self._set_playback_controls_visible(False)
+        self._update_target_video_metrics()
 
     def _build_video_panel_with_corner_btn(self, label_text: str) -> tuple[QWidget, QLabel, QPushButton]:
         container = QWidget()
@@ -294,8 +313,12 @@ class VideoSystemWindow(QMainWindow):
         lay.setVerticalSpacing(8)
 
         self.model_mode_combo = QComboBox()
-        self.model_mode_combo.addItems(["hybrid", "classic_all", "haar_face", "hog_person", "yolo"])
+        # 已下线 Hybrid 模式，仅保留传统模式与 YOLO 模式。
+        # self.model_mode_combo.addItems(["hybrid", "classic_all", "haar_face", "hog_person", "yolo"])
+        self.model_mode_combo.addItems(["yolo", "classic_all", "haar_face", "hog_person"])
         self.model_mode_combo.setCurrentText(self.config.default_model_mode)
+        if self.model_mode_combo.currentText().strip() == "":
+            self.model_mode_combo.setCurrentText("yolo")
         self.yolo_model_combo = QComboBox()
         self.yolo_model_combo.addItems(self.config.yolo_model_candidates)
         self.yolo_model_combo.setCurrentText(self.config.default_yolo_model)
@@ -368,6 +391,8 @@ class VideoSystemWindow(QMainWindow):
         self.detect_btn.clicked.connect(self.toggle_detection)
         self.apply_model_btn.clicked.connect(self.apply_model_selection)
         self.model_mode_combo.currentTextChanged.connect(self._update_model_widgets_state)
+        self.resolution_combo.currentTextChanged.connect(lambda _: self._update_target_video_metrics())
+        self.fps_combo.currentTextChanged.connect(lambda _: self._update_target_video_metrics())
 
         self.rec_start_btn.clicked.connect(self.start_recording)
         self.rec_stop_btn.clicked.connect(self.stop_recording)
@@ -430,9 +455,52 @@ class VideoSystemWindow(QMainWindow):
         self.big_play_btn.setText("▶")
         self._update_big_play_button_visibility()
 
+    def _format_resolution(self, width: Optional[int], height: Optional[int]) -> str:
+        if width is None or height is None:
+            return "--"
+        return f"{int(width)}x{int(height)}"
+
+    def _format_fps(self, fps: Optional[float]) -> str:
+        if fps is None:
+            return "--"
+        return f"{fps:.1f}"
+
+    def _refresh_status_label(self) -> None:
+        live_res = self._format_resolution(self._live_width, self._live_height)
+        live_fps = self._format_fps(self._live_fps)
+        target_res = self._format_resolution(self._target_width, self._target_height)
+        target_fps = self._format_fps(float(self._target_fps))
+        full_text = (
+            f"{self.last_status}"
+            f" | 实时分辨率: {live_res}"
+            f" ； 实时FPS: {live_fps}"
+            f" | 目标分辨率: {target_res}"
+            f" ； 目标FPS: {target_fps}"
+        )
+        self.status_label.setText(full_text)
+
     def _set_status(self, message: str) -> None:
         self.last_status = message
-        self.status_label.setText(message)
+        self._refresh_status_label()
+
+    def _update_target_video_metrics(self) -> None:
+        try:
+            self._target_width, self._target_height = map(int, self.resolution_combo.currentText().split("x"))
+        except Exception:
+            self._target_width, self._target_height = None, None
+        try:
+            self._target_fps = int(self.fps_combo.currentText())
+        except Exception:
+            self._target_fps = None
+        self._refresh_status_label()
+
+    def _reset_live_video_metrics(self) -> None:
+        self._live_width = None
+        self._live_height = None
+        self._live_fps = None
+        self._fps_last_tick = perf_counter()
+        self._fps_frame_count = 0
+        self._refresh_status_label()
 
     def _update_action_states(self) -> None:
         is_live_active = self.timer.isActive() and self.capture_service is not None
@@ -509,7 +577,9 @@ class VideoSystemWindow(QMainWindow):
             self.playback_label.setPixmap(self._scale_for_label(self._last_playback_pixmap, self.playback_label))
 
     def _update_model_widgets_state(self) -> None:
-        self.yolo_model_combo.setEnabled(self.model_mode_combo.currentText().strip() in {"hybrid", "yolo"})
+        # Hybrid 模式已下线，仅 yolo 模式需要启用 YOLO 版本下拉框。
+        # self.yolo_model_combo.setEnabled(self.model_mode_combo.currentText().strip() in {"hybrid", "yolo"})
+        self.yolo_model_combo.setEnabled(self.model_mode_combo.currentText().strip() in {"yolo"})
 
     def apply_model_selection(self, show_message_box: bool = True) -> None:
         mode = self.model_mode_combo.currentText().strip()
@@ -589,8 +659,10 @@ class VideoSystemWindow(QMainWindow):
             self.capture_service = None
             return
 
-        self.timer.start(max(10, int(1000 / max(fps, 1))))
-        self._set_status(f"摄像头已启动: {idx}, {width}x{height}@{fps}FPS")
+        self._update_target_video_metrics()
+        self._reset_live_video_metrics()
+        self.timer.start(33)
+        self._set_status(f"摄像头已启动: {idx}")
         self._update_action_states()
 
     def stop_camera(self) -> None:
@@ -602,6 +674,7 @@ class VideoSystemWindow(QMainWindow):
         self._last_live_pixmap = None
         self.live_label.clear()
         self.live_label.setText("实时画面")
+        self._reset_live_video_metrics()
         self._set_status("摄像头已停止")
         self._update_action_states()
 
@@ -640,15 +713,28 @@ class VideoSystemWindow(QMainWindow):
             self._set_status("读取摄像头画面失败")
             return
 
+        self._live_height, self._live_width = frame.shape[:2]
+        self._fps_frame_count += 1
+        now_tick = perf_counter()
+        elapsed = now_tick - self._fps_last_tick
+        if elapsed >= 0.5:
+            self._live_fps = self._fps_frame_count / elapsed
+            self._fps_last_tick = now_tick
+            self._fps_frame_count = 0
+
         if self.detect_enabled:
             frame = self.detector.draw_detections(frame, self.detector.detect(frame))
 
         now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cv2.putText(frame, now_text, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
 
-        new_file = self.recorder.write(frame, int(self.fps_combo.currentText()))
+        output_width, output_height = map(int, self.resolution_combo.currentText().split("x"))
+        output_fps = int(self.fps_combo.currentText())
+        new_file = self.recorder.write(frame, output_size=(output_width, output_height), output_fps=output_fps)
         if new_file is not None:
             self._set_status(f"新录制文件: {new_file}")
+        else:
+            self._refresh_status_label()
 
         self._last_live_pixmap = self._frame_to_pixmap(frame)
         self.live_label.setPixmap(self._scale_for_label(self._last_live_pixmap, self.live_label))
@@ -766,14 +852,17 @@ class VideoSystemWindow(QMainWindow):
         self._set_status("回放检测已开启" if enabled else "回放检测已关闭")
 
     def export_detected_video(self) -> None:
-        input_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择待检测导出视频",
-            str(self.config.output_dir),
-            "Video Files (*.mp4 *.avi *.mkv *.mov)",
-        )
-        if not input_path:
-            return
+        if self.playback_service.cap is not None and self.playback_service.current_file_path is not None:
+            input_path = str(self.playback_service.current_file_path)
+        else:
+            input_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择待检测导出视频",
+                str(self.config.output_dir),
+                "Video Files (*.mp4 *.avi *.mkv *.mov)",
+            )
+            if not input_path:
+                return
 
         default_name = Path(input_path).stem + "_detected.mp4"
         output_path, _ = QFileDialog.getSaveFileName(
@@ -785,14 +874,28 @@ class VideoSystemWindow(QMainWindow):
         if not output_path:
             return
 
+        try:
+            target_width, target_height = map(int, self.resolution_combo.currentText().split("x"))
+        except Exception:
+            target_width, target_height = 1280, 720
+
+        try:
+            target_fps = float(int(self.fps_combo.currentText()))
+        except Exception:
+            target_fps = 25.0
+
+        mode = self.model_mode_combo.currentText().strip()
+        yolo_name = self.yolo_model_combo.currentText().strip()
+        ok_model, model_msg = self.detector.set_mode(mode, yolo_model_name=yolo_name)
+        if not ok_model:
+            QMessageBox.warning(self, "模型提示", f"当前模型应用失败，已按可用模式导出。\n{model_msg}")
+        self._set_status(f"导出使用模型: {self.detector.mode}")
+
         cap = cv2.VideoCapture(input_path)
         if not cap.isOpened():
             QMessageBox.critical(self, "错误", f"无法打开视频文件: {input_path}")
             return
 
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
         ext = Path(output_path).suffix.lower()
@@ -801,7 +904,7 @@ class VideoSystemWindow(QMainWindow):
         else:
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 
-        writer = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+        writer = cv2.VideoWriter(output_path, fourcc, target_fps, (target_width, target_height))
         if not writer.isOpened():
             cap.release()
             QMessageBox.critical(self, "错误", f"无法创建输出文件: {output_path}")
@@ -814,7 +917,9 @@ class VideoSystemWindow(QMainWindow):
 
         processed = 0
         cancelled = False
-        self._set_status("开始离线检测导出，请稍候...")
+        self._set_status(
+            f"开始离线检测导出: {target_width}x{target_height} @ {target_fps:.1f}FPS, 模式={self.detector.mode}"
+        )
 
         while True:
             ok, frame = cap.read()
@@ -822,6 +927,7 @@ class VideoSystemWindow(QMainWindow):
                 break
 
             detected_frame = self.detector.draw_detections(frame, self.detector.detect(frame))
+            detected_frame = cv2.resize(detected_frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
             writer.write(detected_frame)
 
             processed += 1
@@ -841,7 +947,14 @@ class VideoSystemWindow(QMainWindow):
             return
 
         self._set_status(f"检测结果导出成功: {output_path}")
-        QMessageBox.information(self, "完成", f"检测结果导出成功:\n{output_path}")
+        QMessageBox.information(
+            self,
+            "完成",
+            (
+                f"检测结果导出成功:\n{output_path}\n\n"
+                f"导出参数: {target_width}x{target_height}, {target_fps:.1f}FPS, 模型={self.detector.mode}"
+            ),
+        )
 
     def convert_video(self) -> None:
         input_path, _ = QFileDialog.getOpenFileName(self, "选择待转换文件", str(self.config.output_dir), "Video Files (*.mp4 *.avi *.mkv *.mov)")

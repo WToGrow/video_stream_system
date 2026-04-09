@@ -8,10 +8,12 @@ import cv2
 
 class PlaybackService:
     # 初始化回放服务状态并准备视频句柄。
+    # 执行对应功能逻辑。
     def __init__(self) -> None:
         self.cap: Optional[cv2.VideoCapture] = None
         self.paused = False
         self._duration_seconds: float = 0.0
+        self.current_file_path: Optional[Path] = None
 
     # 打开本地视频并计算总时长。
     def open(self, file_path: Path) -> None:
@@ -20,6 +22,7 @@ class PlaybackService:
         if not self.cap.isOpened():
             raise RuntimeError(f"无法打开视频文件: {file_path}")
         self.paused = False
+        self.current_file_path = file_path
 
         fps = self.cap.get(cv2.CAP_PROP_FPS) or 25
         total_frames = self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
@@ -72,3 +75,4 @@ class PlaybackService:
             self.cap.release()
             self.cap = None
         self._duration_seconds = 0.0
+        self.current_file_path = None

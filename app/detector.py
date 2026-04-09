@@ -30,10 +30,11 @@ class HybridDetector:
     支持多模型切换：
     - 传统模型：haar_face、hog_person、classic_all
     - YOLO 系列：yolo（结合 yolo_model_name）
-    - hybrid：classic_all + yolo
+    # - hybrid：classic_all + yolo（已下线，仅保留注释）
     """
 
     # 执行检测器相关功能逻辑。
+    # 执行对应功能逻辑。
     def __init__(
         self,
         yolo_model_name: str = "yolov8n.pt",
@@ -150,7 +151,9 @@ class HybridDetector:
         return True, f"已切换到模型: {self.mode}"
 
     def _uses_yolo(self, mode: str) -> bool:
-        return mode in {"yolo", "hybrid"}
+        # Hybrid 模式已下线，仅保留注释说明原逻辑。
+        # return mode in {"yolo", "hybrid"}
+        return mode in {"yolo"}
 
     def _load_yolo_if_needed(self, force: bool = False) -> bool:
         if not self._uses_yolo(self.mode):
@@ -219,8 +222,8 @@ class HybridDetector:
         if self.mode == "yolo":
             return self._detect_yolo(frame)
 
-        # 默认 hybrid：传统 + YOLO（若YOLO不可用则自动仅传统）
-        return self._detect_face(frame) + self._detect_hog_person(frame) + self._detect_yolo(frame)
+        # return self._detect_face(frame) + self._detect_hog_person(frame) + self._detect_yolo(frame)
+        return self._detect_yolo(frame)
 
     @staticmethod
     def draw_detections(frame: np.ndarray, detections: List[Detection]) -> np.ndarray:

@@ -19,6 +19,7 @@ class FullscreenViewer(QWidget):
     """独立的全屏画面显示窗口。"""
 
     # 执行当前界面组件方法逻辑。
+    # 执行对应功能逻辑。
     def __init__(self, title: str) -> None:
         super().__init__()
         self.setWindowTitle(title)
