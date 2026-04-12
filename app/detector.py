@@ -34,17 +34,18 @@ class HybridDetector:
     """
 
     # 执行检测器相关功能逻辑。
-    # 执行对应功能逻辑。
     def __init__(
         self,
         yolo_model_name: str = "yolov8n.pt",
         mode: str = "yolo",
         yolo_dir: Path | str = Path("yolo"),
+        normalize_classic_confidence: bool = True,
     ) -> None:
         self.yolo_model_name = yolo_model_name
         self.mode = mode
         self.yolo_dir = Path(yolo_dir)
         self.yolo_dir.mkdir(parents=True, exist_ok=True)
+        self.normalize_classic_confidence = normalize_classic_confidence
 
         self.face_cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -53,6 +54,8 @@ class HybridDetector:
         self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
         self.vehicle_labels = {"car", "bus", "truck", "motorcycle"}
+        self._yolo_classes = [0, 2, 3, 5, 7]  # person/car/motorcycle/bus/truck (COCO)
+        # self._yolo_imgsz = 640
 
         # 自动选择推理设备：优先 GPU
         self.device = "cpu"
@@ -171,21 +174,61 @@ class HybridDetector:
         self.yolo_enabled = ok
         return ok
 
+    @staticmethod
+    def _normalize_scores(scores: np.ndarray) -> np.ndarray:
+        if scores.size == 0:
+            return scores
+        s_min = float(np.min(scores))
+        s_max = float(np.max(scores))
+        if s_max - s_min < 1e-9:
+            return np.full_like(scores, 0.5, dtype=np.float32)
+        normalized = (scores - s_min) / (s_max - s_min)
+        return normalized.astype(np.float32)
+
     def _detect_face(self, frame: np.ndarray) -> List[Detection]:
         detections: List[Detection] = []
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = self.face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5)
-        for (x, y, w, h) in faces:
-            detections.append(Detection("face", 1.0, (x, y, x + w, y + h)))
+
+        # OpenCV 4.x 可返回 rejectLevels 与 levelWeights，用于表示候选强度。
+        # 某些构建环境可能不支持 outputRejectLevels 参数，因此保留兼容回退。
+        faces = []
+        face_scores = np.array([], dtype=np.float32)
+        try:
+            faces, _, level_weights = self.face_cascade.detectMultiScale3(
+                gray,
+                scaleFactor=1.2,
+                minNeighbors=5,
+                outputRejectLevels=True,
+            )
+            face_scores = np.array(level_weights, dtype=np.float32).reshape(-1)
+        except Exception:
+            faces = self.face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5)
+            face_scores = np.ones(len(faces), dtype=np.float32)
+
+        if self.normalize_classic_confidence:
+            confs = self._normalize_scores(face_scores)
+        else:
+            confs = face_scores
+
+        for i, (x, y, w, h) in enumerate(faces):
+            conf = float(confs[i]) if i < len(confs) else 0.0
+            detections.append(Detection("face", conf, (x, y, x + w, y + h)))
         return detections
 
     def _detect_hog_person(self, frame: np.ndarray) -> List[Detection]:
         detections: List[Detection] = []
-        rects, _ = self.hog.detectMultiScale(
+        rects, weights = self.hog.detectMultiScale(
             frame, winStride=(8, 8), padding=(8, 8), scale=1.05
         )
-        for (x, y, w, h) in rects:
-            detections.append(Detection("person", 0.6, (x, y, x + w, y + h)))
+        weight_scores = np.array(weights, dtype=np.float32).reshape(-1)
+        if self.normalize_classic_confidence:
+            confs = self._normalize_scores(weight_scores)
+        else:
+            confs = weight_scores
+
+        for i, (x, y, w, h) in enumerate(rects):
+            conf = float(confs[i]) if i < len(confs) else 0.0
+            detections.append(Detection("person", conf, (x, y, x + w, y + h)))
         return detections
 
     def _detect_yolo(self, frame: np.ndarray) -> List[Detection]:
@@ -197,7 +240,16 @@ class HybridDetector:
         if model is None:
             return detections
 
-        results = model(frame, verbose=False, device=self.device)
+        infer_kwargs = {
+            "verbose": False,
+            "device": self.device,
+            # "imgsz": self._yolo_imgsz,
+            "classes": self._yolo_classes,
+        }
+        # if self.device.startswith("cuda"):
+        #     infer_kwargs["half"] = True
+
+        results = model(frame, **infer_kwargs)
         for result in results:
             names: Dict[int, str] = result.names
             for box in result.boxes:

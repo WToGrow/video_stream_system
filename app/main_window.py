@@ -4,12 +4,13 @@ import ctypes
 import sys
 from ctypes import wintypes
 from datetime import datetime
+import os
 from pathlib import Path
 from time import perf_counter
 from typing import Optional
 
 import cv2
-from PyQt5.QtCore import QEvent, QTimer, Qt
+from PyQt5.QtCore import QEvent, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -33,17 +34,180 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .camera_utils import list_available_cameras
 from .config import AppConfig
-from .converter import convert_video_format
+from .converter import convert_video_format_cancellable
 from .detector import HybridDetector
+from .display_utils import format_fps, format_resolution, format_seconds
 from .playback import PlaybackService
 from .recording import TimedVideoRecorder
 from .styles import MAIN_WINDOW_QSS
 from .ui_components import CollapsibleSection, FullscreenViewer
 from .video_capture import CaptureSettings, VideoCaptureService
+from .utils import timestamp_str
+
+
+class PlaybackDetectWorker(QObject):
+    frame_ready = pyqtSignal(object)
+
+    def __init__(self, detector: HybridDetector) -> None:
+        super().__init__()
+        self.detector = detector
+        self.enabled = False
+        self.busy = False
+
+    @pyqtSlot(bool)
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+    @pyqtSlot(object)
+    def process_frame(self, payload) -> None:
+        if payload is None:
+            return
+        if self.busy:
+            return
+
+        frame = payload
+        session_id = None
+        frame_seq = None
+        if isinstance(payload, tuple):
+            if len(payload) == 3:
+                frame, session_id, frame_seq = payload
+            elif len(payload) == 2:
+                frame, session_id = payload
+
+        if frame is None:
+            return
+
+        self.busy = True
+        try:
+            out_frame = frame
+            if self.enabled:
+                detections = self.detector.detect(frame)
+                out_frame = self.detector.draw_detections(frame, detections)
+            self.frame_ready.emit((out_frame, session_id, frame_seq))
+        finally:
+            self.busy = False
+
+
+class LiveDetectWorker(QObject):
+    frame_ready = pyqtSignal(object)
+
+    def __init__(self, detector: HybridDetector) -> None:
+        super().__init__()
+        self.detector = detector
+        self.enabled = True
+        self.busy = False
+        self.detect_every_n = 2
+        self._frame_counter = 0
+        self._last_detections = []
+
+    @pyqtSlot(bool)
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+        if not enabled:
+            self._last_detections = []
+
+    @pyqtSlot(object)
+    def process_frame(self, payload) -> None:
+        if payload is None or self.busy:
+            return
+
+        frame = None
+        ts_text = None
+        record_meta = None
+
+        if isinstance(payload, dict):
+            frame = payload.get("frame")
+            ts_text = payload.get("ts_text")
+            record_meta = payload.get("record_meta")
+        else:
+            frame = payload
+            if isinstance(payload, tuple) and len(payload) == 2:
+                frame, ts_text = payload
+
+        if frame is None:
+            return
+
+        self.busy = True
+        try:
+            out_frame = frame
+            if self.enabled:
+                self._frame_counter += 1
+                should_detect = self._frame_counter % max(1, int(self.detect_every_n)) == 0
+                if should_detect or not self._last_detections:
+                    self._last_detections = self.detector.detect(frame)
+                out_frame = self.detector.draw_detections(frame, self._last_detections)
+            self.frame_ready.emit(
+                {
+                    "frame": out_frame,
+                    "ts_text": ts_text,
+                    "record_meta": record_meta,
+                }
+            )
+        finally:
+            self.busy = False
+
+
+class ConvertWorker(QObject):
+    finished = pyqtSignal(bool, str)
+    progress = pyqtSignal(int, str)
+
+    def __init__(self, input_path: Path, output_path: Path) -> None:
+        super().__init__()
+        self.input_path = input_path
+        self.output_path = output_path
+        self._cancel_requested = False
+
+    @pyqtSlot()
+    def run(self) -> None:
+        ok, message = convert_video_format_cancellable(
+            self.input_path,
+            self.output_path,
+            is_cancelled=lambda: self._cancel_requested,
+            on_progress=lambda p, t: self.progress.emit(p, t),
+        )
+        self.finished.emit(ok, message)
+
+    @pyqtSlot()
+    def cancel(self) -> None:
+        self._cancel_requested = True
 
 
 class VideoSystemWindow(QMainWindow):
+    playback_frame_signal = pyqtSignal(object)
+    live_frame_signal = pyqtSignal(object)
+
+    def _show_message_box(
+        self,
+        icon: QMessageBox.Icon,
+        title: str,
+        text: str,
+        buttons: QMessageBox.StandardButtons = QMessageBox.Ok,
+        default_button: QMessageBox.StandardButton = QMessageBox.NoButton,
+    ):
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        if default_button != QMessageBox.NoButton:
+            box.setDefaultButton(default_button)
+
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.setSizeGripEnabled(True)
+        box.setMinimumWidth(560)
+        box.adjustSize()
+        return box.exec_()
+
+    def _prepare_progress_dialog(self, dialog: QProgressDialog, min_width: int = 560) -> None:
+        dialog.setMinimumWidth(min_width)
+        dialog.setSizeGripEnabled(True)
+        label = dialog.findChild(QLabel)
+        if label is not None:
+            label.setWordWrap(True)
+        dialog.adjustSize()
+
     # Windows 设备变更消息：设备到达或移除。
     WM_DEVICECHANGE = 0x0219
     DBT_DEVICEARRIVAL = 0x8000
@@ -85,13 +249,38 @@ class VideoSystemWindow(QMainWindow):
         self._live_fps: Optional[float] = None
         self._fps_last_tick = perf_counter()
         self._fps_frame_count = 0
+        self._status_last_tick = perf_counter()
+        self._last_live_frame = None
         self._user_is_dragging_slider = False
         self._playback_controls_visible = True
+        self._live_session_id = 0
+        self._playback_session_id = 0
+        self._playback_frame_seq = 0
+        self._playback_latest_enqueued_seq = 0
+        self._recording_warned_mismatch: Optional[tuple[int, int, int, int, int, int]] = None
+        self.convert_thread: Optional[QThread] = None
+        self.convert_worker: Optional[ConvertWorker] = None
+        self.convert_progress_dialog: Optional[QProgressDialog] = None
+        self._last_play_pause_click_time = 0  # 播放暂停按钮防抖时间戳
 
         self.playback_hover_hide_timer = QTimer(self)
         self.playback_hover_hide_timer.setSingleShot(True)
         self.playback_hover_hide_timer.setInterval(1200)
         self.playback_hover_hide_timer.timeout.connect(self._hide_playback_controls_if_playing)
+
+        self.playback_detect_thread = QThread(self)
+        self.playback_detect_worker = PlaybackDetectWorker(self.detector)
+        self.playback_detect_worker.moveToThread(self.playback_detect_thread)
+        self.playback_frame_signal.connect(self.playback_detect_worker.process_frame)
+        self.playback_detect_worker.frame_ready.connect(self._on_playback_detected_frame_ready)
+        self.playback_detect_thread.start()
+
+        self.live_detect_thread = QThread(self)
+        self.live_detect_worker = LiveDetectWorker(self.detector)
+        self.live_detect_worker.moveToThread(self.live_detect_thread)
+        self.live_frame_signal.connect(self.live_detect_worker.process_frame)
+        self.live_detect_worker.frame_ready.connect(self._on_live_detected_frame_ready)
+        self.live_detect_thread.start()
 
         self._camera_refresh_timer = QTimer(self)
         self._camera_refresh_timer.setSingleShot(True)
@@ -231,7 +420,7 @@ class VideoSystemWindow(QMainWindow):
 
         self.forward_btn = QToolButton()
         self.forward_btn.setObjectName("playbackIconBtn")
-        self.forward_btn.setToolTip("快进10秒")
+        self.forward_btn.setToolTip("快进5秒")
 
         self.playback_detect_btn = QToolButton()
         self.playback_detect_btn.setObjectName("playbackAuxBtn")
@@ -270,6 +459,9 @@ class VideoSystemWindow(QMainWindow):
         layout.addWidget(self.playback_overlay, 0, 0, alignment=Qt.AlignBottom)
         layout.addWidget(self.big_play_btn, 0, 0, alignment=Qt.AlignCenter)
         layout.addWidget(self.stop_playback_icon_btn, 0, 0, alignment=Qt.AlignTop | Qt.AlignRight)
+
+        # 保证回放全屏按钮位于最上层，避免被底部浮层遮挡导致无法点击。
+        fullscreen_btn.raise_()
         return container, video_label, fullscreen_btn
 
     def _build_capture_content(self) -> QWidget:
@@ -404,8 +596,8 @@ class VideoSystemWindow(QMainWindow):
         self.detect_btn.clicked.connect(self.toggle_detection)
         self.apply_model_btn.clicked.connect(self.apply_model_selection)
         self.model_mode_combo.currentTextChanged.connect(self._update_model_widgets_state)
-        self.resolution_combo.currentTextChanged.connect(lambda _: self._update_target_video_metrics())
-        self.fps_combo.currentTextChanged.connect(lambda _: self._update_target_video_metrics())
+        self.resolution_combo.currentTextChanged.connect(self.on_capture_settings_changed)
+        self.fps_combo.currentTextChanged.connect(self.on_capture_settings_changed)
 
         self.rec_start_btn.clicked.connect(self.start_recording)
         self.rec_stop_btn.clicked.connect(self.stop_recording)
@@ -417,7 +609,7 @@ class VideoSystemWindow(QMainWindow):
         self.playback_seek_slider.sliderReleased.connect(self.seek_playback_from_slider)
         self.back_btn.clicked.connect(lambda: self.seek_playback_relative(-10))
         self.play_pause_btn.clicked.connect(self.pause_video)
-        self.forward_btn.clicked.connect(lambda: self.seek_playback_relative(10))
+        self.forward_btn.clicked.connect(lambda: self.seek_playback_relative(5))
         self.playback_detect_btn.toggled.connect(self.toggle_playback_detection)
         self.big_play_btn.clicked.connect(self.pause_video)
         self.export_detected_btn.clicked.connect(self.export_detected_video)
@@ -441,15 +633,6 @@ class VideoSystemWindow(QMainWindow):
     def _apply_styles(self) -> None:
         self.setStyleSheet(MAIN_WINDOW_QSS)
 
-    @staticmethod
-    def _format_seconds(total_seconds: int) -> str:
-        total_seconds = max(0, int(total_seconds))
-        mm, ss = divmod(total_seconds, 60)
-        hh, mm = divmod(mm, 60)
-        if hh > 0:
-            return f"{hh:02d}:{mm:02d}:{ss:02d}"
-        return f"{mm:02d}:{ss:02d}"
-
     def _set_playback_controls_visible(self, visible: bool) -> None:
         if self._playback_controls_visible == visible:
             return
@@ -468,21 +651,11 @@ class VideoSystemWindow(QMainWindow):
         self.big_play_btn.setText("▶")
         self._update_big_play_button_visibility()
 
-    def _format_resolution(self, width: Optional[int], height: Optional[int]) -> str:
-        if width is None or height is None:
-            return "--"
-        return f"{int(width)}x{int(height)}"
-
-    def _format_fps(self, fps: Optional[float]) -> str:
-        if fps is None:
-            return "--"
-        return f"{fps:.1f}"
-
     def _refresh_status_label(self) -> None:
-        live_res = self._format_resolution(self._live_width, self._live_height)
-        live_fps = self._format_fps(self._live_fps)
-        target_res = self._format_resolution(self._target_width, self._target_height)
-        target_fps = self._format_fps(float(self._target_fps))
+        live_res = format_resolution(self._live_width, self._live_height)
+        live_fps = format_fps(self._live_fps)
+        target_res = format_resolution(self._target_width, self._target_height)
+        target_fps = format_fps(float(self._target_fps))
         full_text = (
             f"{self.last_status}"
             f" | 实时分辨率: {live_res}"
@@ -526,7 +699,7 @@ class VideoSystemWindow(QMainWindow):
         self.rec_start_btn.setEnabled(is_live_active and not self.recorder.is_recording)
         self.rec_stop_btn.setEnabled(is_live_active and self.recorder.is_recording)
 
-        self.open_video_btn.setEnabled(not is_live_active)
+        self.open_video_btn.setEnabled(True)
         self.stop_playback_icon_btn.setEnabled(has_playback)
         self.playback_seek_slider.setEnabled(has_playback)
         self.back_btn.setEnabled(has_playback)
@@ -535,7 +708,7 @@ class VideoSystemWindow(QMainWindow):
         self.playback_detect_btn.setEnabled(has_playback)
         self.big_play_btn.setEnabled(has_playback)
         self.export_detected_btn.setEnabled(True)
-        self.playback_fullscreen_btn.setEnabled(self._last_playback_pixmap is not None)
+        self.playback_fullscreen_btn.setEnabled(has_playback)
         self.live_fullscreen_btn.setEnabled(self._last_live_pixmap is not None)
 
         _ = is_playback_active
@@ -559,26 +732,11 @@ class VideoSystemWindow(QMainWindow):
         else:
             self._set_status("YOLO模型预加载失败，将使用传统算法，系统可继续运行")
 
-    def _can_read_camera(self, index: int) -> bool:
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            cap.release()
-            cap = cv2.VideoCapture(index)
-        if not cap.isOpened():
-            cap.release()
-            return False
-        ok, frame = cap.read()
-        cap.release()
-        return ok and frame is not None and getattr(frame, "size", 0) > 0
-
     def _load_camera_list(self) -> None:
         current_data = self.camera_combo.currentData()
         self.camera_combo.blockSignals(True)
         self.camera_combo.clear()
-        available = []
-        for i in range(5):
-            if self._can_read_camera(i):
-                available.append(i)
+        available = list_available_cameras(max_index_exclusive=5)
         if not available:
             self.camera_combo.addItem("无可用摄像头", -1)
         else:
@@ -615,7 +773,7 @@ class VideoSystemWindow(QMainWindow):
         ok, message = self.detector.set_mode(mode, yolo_model_name=yolo_name)
         self._set_status(message)
         if show_message_box and not ok:
-            QMessageBox.warning(self, "模型提示", message)
+            self._show_message_box(QMessageBox.Warning, "模型提示", message)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -666,25 +824,22 @@ class VideoSystemWindow(QMainWindow):
 
     def show_live_fullscreen(self) -> None:
         if self._last_live_pixmap is None:
-            QMessageBox.information(self, "提示", "当前无实时画面可全屏显示")
+            self._show_message_box(QMessageBox.Information, "提示", "当前无实时画面可全屏显示")
             return
         self.live_fullscreen_viewer.showFullScreen()
         self.live_fullscreen_viewer.set_pixmap(self._last_live_pixmap)
 
     def show_playback_fullscreen(self) -> None:
         if self._last_playback_pixmap is None:
-            QMessageBox.information(self, "提示", "当前无回放画面可全屏显示")
+            self._show_message_box(QMessageBox.Information, "提示", "当前无回放画面可全屏显示")
             return
         self.playback_fullscreen_viewer.showFullScreen()
         self.playback_fullscreen_viewer.set_pixmap(self._last_playback_pixmap)
 
     def start_camera(self) -> None:
-        if self.playback_timer.isActive() or self.playback_service.cap is not None:
-            self.stop_playback()
-
         idx = self.camera_combo.currentData()
         if idx is None or idx < 0:
-            QMessageBox.warning(self, "提示", "未检测到可用摄像头")
+            self._show_message_box(QMessageBox.Warning, "提示", "未检测到可用摄像头")
             return
 
         width, height = map(int, self.resolution_combo.currentText().split("x"))
@@ -694,28 +849,48 @@ class VideoSystemWindow(QMainWindow):
         try:
             self.capture_service.open()
         except Exception as e:
-            QMessageBox.critical(self, "错误", str(e))
+            self._show_message_box(QMessageBox.Critical, "错误", str(e))
             self.capture_service = None
             return
 
         self._update_target_video_metrics()
         self._reset_live_video_metrics()
+        self._live_session_id += 1
         self.timer.start(33)
         self._set_status(f"摄像头已启动: {idx}")
         self._update_action_states()
 
     def stop_camera(self) -> None:
         self.timer.stop()
+        self._live_session_id += 1
         if self.capture_service:
             self.capture_service.release()
             self.capture_service = None
         self.recorder.stop()
+        self._last_live_frame = None
         self._last_live_pixmap = None
         self.live_label.clear()
         self.live_label.setText("实时画面")
+        if self.live_fullscreen_viewer.isVisible():
+            self.live_fullscreen_viewer.hide()
         self._reset_live_video_metrics()
         self._set_status("摄像头已停止")
         self._update_action_states()
+
+    def on_capture_settings_changed(self) -> None:
+        self._update_target_video_metrics()
+
+        if not (self.timer.isActive() and self.capture_service is not None):
+            return
+
+        width, height = map(int, self.resolution_combo.currentText().split("x"))
+        fps = int(self.fps_combo.currentText())
+
+        self.capture_service.settings = CaptureSettings(width, height, fps)
+        self.capture_service._apply_settings()
+
+        self.capture_service.get_actual_settings()
+        self._refresh_status_label()
 
     # 摄像头运行中切换下拉项时自动重连到新设备。
     def on_camera_selection_changed(self) -> None:
@@ -734,6 +909,7 @@ class VideoSystemWindow(QMainWindow):
             self._set_status("请先启动摄像头后再切换检测")
             return
         self.detect_enabled = not self.detect_enabled
+        self.live_detect_worker.set_enabled(self.detect_enabled)
         self.detect_btn.setText("关闭检测" if self.detect_enabled else "开启检测")
         self._set_status("已开启智能检测" if self.detect_enabled else "已关闭智能检测")
 
@@ -742,6 +918,7 @@ class VideoSystemWindow(QMainWindow):
             self._set_status("请先启动摄像头后再开始录制")
             return
 
+        self._recording_warned_mismatch = None
         self.recorder.prefix = self.record_prefix_input.text().strip() or "video"
         self.recorder.interval_minutes = self.interval_spin.value()
         self.recorder.format = self.format_combo.currentText()
@@ -759,10 +936,24 @@ class VideoSystemWindow(QMainWindow):
     def update_frame(self) -> None:
         if not self.capture_service:
             return
-        ok, frame = self.capture_service.read()
+
+        try:
+            ok, frame = self.capture_service.read()
+        except Exception as e:
+            self.timer.stop()
+            if self.capture_service:
+                self.capture_service.release()
+                self.capture_service = None
+            self.recorder.stop()
+            self._set_status(f"读取摄像头异常，已自动停止: {e}")
+            self._update_action_states()
+            return
+
         if not ok:
             self._set_status("读取摄像头画面失败")
             return
+
+        self._last_live_frame = frame.copy()
 
         self._live_height, self._live_width = frame.shape[:2]
         self._fps_frame_count += 1
@@ -773,43 +964,121 @@ class VideoSystemWindow(QMainWindow):
             self._fps_last_tick = now_tick
             self._fps_frame_count = 0
 
-        if self.detect_enabled:
-            frame = self.detector.draw_detections(frame, self.detector.detect(frame))
-
         now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cv2.putText(frame, now_text, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
 
-        output_width, output_height = map(int, self.resolution_combo.currentText().split("x"))
-        output_fps = int(self.fps_combo.currentText())
-        new_file = self.recorder.write(frame, output_size=(output_width, output_height), output_fps=output_fps)
-        if new_file is not None:
-            self._set_status(f"新录制文件: {new_file}")
-        else:
+        target_width, target_height = map(int, self.resolution_combo.currentText().split("x"))
+        target_fps = int(self.fps_combo.currentText())
+
+        actual_width, actual_height = frame.shape[1], frame.shape[0]
+        _, _, actual_fps = self.capture_service.get_actual_settings()
+        actual_fps = int(actual_fps) if int(actual_fps) > 0 else target_fps
+
+        output_width, output_height = target_width, target_height
+        output_fps = target_fps
+
+        mismatch_key = (
+            target_width,
+            target_height,
+            target_fps,
+            actual_width,
+            actual_height,
+            actual_fps,
+        )
+        has_mismatch = (
+            target_width != actual_width
+            or target_height != actual_height
+            or target_fps != actual_fps
+        )
+
+        if self.recorder.is_recording and has_mismatch:
+            output_width, output_height = actual_width, actual_height
+            output_fps = actual_fps
+            if self._recording_warned_mismatch != mismatch_key:
+                self._recording_warned_mismatch = mismatch_key
+                reason = "摄像头驱动/设备能力限制，未能按目标参数输出"
+                self._show_message_box(
+                    QMessageBox.Warning,
+                    "录制参数提示",
+                    (
+                        "检测到目标采集参数与实际参数不一致。\n"
+                        f"目标: {target_width}x{target_height}@{target_fps}fps\n"
+                        f"实际: {actual_width}x{actual_height}@{actual_fps}fps\n"
+                        f"原因: {reason}\n"
+                        "为保证录制稳定与可播放性，将按实际分辨率和FPS写入保存。"
+                    ),
+                )
+
+        record_meta = {
+            "should_record": self.recorder.is_recording,
+            "output_width": output_width,
+            "output_height": output_height,
+            "output_fps": output_fps,
+            "status_tick": now_tick,
+            "live_session_id": self._live_session_id,
+        }
+
+        if not self.live_detect_worker.busy:
+            self.live_frame_signal.emit(
+                {
+                    "frame": frame,
+                    "ts_text": now_text,
+                    "record_meta": record_meta,
+                }
+            )
+
+        # 检测线程繁忙时兜底：直接写入当前原始帧（带时间戳），避免漏录。
+        if self.recorder.is_recording and self.live_detect_worker.busy:
+            frame_for_record = frame.copy()
+            cv2.putText(frame_for_record, now_text, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
+            new_file = self.recorder.write(
+                frame_for_record,
+                output_size=(output_width, output_height),
+                output_fps=output_fps,
+            )
+
+            recorder_status = self.recorder.pop_status_message()
+            if recorder_status:
+                self._set_status(recorder_status)
+            elif new_file is not None:
+                self._set_status(f"分段{self.recorder.segment_index}创建成功: {new_file}")
+            elif now_tick - self._status_last_tick >= 0.5:
+                self._refresh_status_label()
+                self._status_last_tick = now_tick
+        elif now_tick - self._status_last_tick >= 0.5:
             self._refresh_status_label()
-
-        self._last_live_pixmap = self._frame_to_pixmap(frame)
-        self.live_label.setPixmap(self._scale_for_label(self._last_live_pixmap, self.live_label))
-        if self.live_fullscreen_viewer.isVisible():
-            self.live_fullscreen_viewer.set_pixmap(self._last_live_pixmap)
-        self._update_action_states()
+            self._status_last_tick = now_tick
 
     def open_video(self) -> None:
-        if self.timer.isActive() or self.capture_service is not None:
-            self.stop_camera()
+        self._playback_frame_seq = 0
+        self._playback_latest_enqueued_seq = 0
 
-        file_path, _ = QFileDialog.getOpenFileName(self, "选择视频文件", str(self.config.output_dir), "Video Files (*.mp4 *.avi *.mkv *.mov)")
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择视频文件",
+            str(self.config.output_dir),
+            "Video Files (*.mp4 *.avi *.mkv *.mov)",
+        )
         if not file_path:
             return
+
+        # 切换视频前，确保旧回放完整关闭，避免资源占用和状态残留。
+        if self.playback_service.cap is not None:
+            self.playback_timer.stop()
+            self.playback_service.release()
+            self._playback_session_id += 1
+
         try:
             self.playback_service.open(Path(file_path))
         except Exception as e:
-            QMessageBox.critical(self, "错误", str(e))
+            self._show_message_box(QMessageBox.Critical, "错误", str(e))
             return
 
         duration_seconds = self.playback_service.get_duration_seconds()
         self.playback_seek_slider.setRange(0, max(0, duration_seconds))
         self.playback_seek_slider.setValue(0)
-        self.playback_progress_label.setText(f"{self._format_seconds(0)} / {self._format_seconds(duration_seconds)}")
+        self.playback_progress_label.setText(
+            f"{format_seconds(0)} / {format_seconds(duration_seconds)}"
+        )
         self.stop_playback_icon_btn.setVisible(True)
         self.playback_hover_hide_timer.stop()
         self._set_playback_controls_visible(True)
@@ -821,20 +1090,36 @@ class VideoSystemWindow(QMainWindow):
         self._update_action_states()
 
     def pause_video(self) -> None:
+        now = perf_counter()
+        if now - self._last_play_pause_click_time < 0.3:    #300ms 防抖保护
+            return
+        self._last_play_pause_click_time = now
         if self.playback_service.cap is None:
             self._set_status("请先打开视频")
             return
         paused = self.playback_service.toggle_pause()
+        # 暂停时推进序号屏障，丢弃所有历史异步结果，避免“暂停后仍播放”。
+        if paused:
+            self._playback_latest_enqueued_seq = self._playback_frame_seq + 1
+        if paused:
+            self.playback_timer.stop()
+        else:
+            if not self.playback_timer.isActive():
+                self.playback_timer.start(33)
         self.playback_hover_hide_timer.stop()
         self._set_playback_controls_visible(True)
         if not paused:
             self._schedule_playback_controls_hide()
         self._update_playback_visual_state()
         self._set_status("回放已暂停" if paused else "回放继续")
+        self._update_action_states()
 
     def stop_playback(self) -> None:
         self.playback_timer.stop()
+        self._playback_frame_seq = 0
+        self._playback_latest_enqueued_seq = 0
         self.playback_service.release()
+        self._playback_session_id += 1
         self._last_playback_pixmap = None
         self.playback_label.clear()
         self.playback_label.setText("回放画面")
@@ -851,12 +1136,18 @@ class VideoSystemWindow(QMainWindow):
         self._update_action_states()
 
     def update_playback_frame(self) -> None:
-        ok, frame = self.playback_service.read_frame()
-        if not ok:
+        try:
+            ok, frame = self.playback_service.read_frame()
+        except Exception as e:
+            self.playback_timer.stop()
+            self.playback_service.release()
+            self._playback_session_id += 1
+            self._set_status(f"回放读取异常，已自动停止: {e}")
+            self._update_action_states()
             return
 
-        if self.playback_detect_enabled:
-            frame = self.detector.draw_detections(frame, self.detector.detect(frame))
+        if not ok:
+            return
 
         current_seconds = self.playback_service.get_current_seconds()
         duration_seconds = self.playback_service.get_duration_seconds()
@@ -865,14 +1156,105 @@ class VideoSystemWindow(QMainWindow):
             self.playback_seek_slider.setValue(max(0, min(current_seconds, duration_seconds)))
             self.playback_seek_slider.blockSignals(False)
         self.playback_progress_label.setText(
-            f"{self._format_seconds(current_seconds)} / {self._format_seconds(duration_seconds)}"
+            f"{format_seconds(current_seconds)} / {format_seconds(duration_seconds)}"
         )
+
+        # 工作线程忙时丢帧；并给每帧附加递增序号，确保只显示最新结果，避免暂停后“拖尾播放”。
+        if not self.playback_detect_worker.busy:
+            self._playback_frame_seq += 1
+            self._playback_latest_enqueued_seq = self._playback_frame_seq
+            self.playback_frame_signal.emit((frame, self._playback_session_id, self._playback_frame_seq))
+
+    @pyqtSlot(object)
+    def _on_playback_detected_frame_ready(self, payload) -> None:
+        if payload is None:
+            return
+
+        frame = payload
+        session_id = None
+        frame_seq = None
+        if isinstance(payload, tuple):
+            if len(payload) == 3:
+                frame, session_id, frame_seq = payload
+            elif len(payload) == 2:
+                frame, session_id = payload
+
+        # 丢弃旧回放会话返回的异步帧，避免切换/退出后残留画面覆盖UI。
+        if session_id is not None and session_id != self._playback_session_id:
+            return
+        # 丢弃过期帧：只显示最新入队帧的检测结果，避免视觉“继续播放”。
+        if frame_seq is not None and frame_seq < self._playback_latest_enqueued_seq:
+            return
+        # 暂停状态下，忽略迟到的异步检测结果，避免暂停后画面继续更新。
+        if self.playback_service.paused:
+            return
+
+        if frame is None or self.playback_service.cap is None:
+            return
 
         self._last_playback_pixmap = self._frame_to_pixmap(frame)
         self.playback_label.setPixmap(self._scale_for_label(self._last_playback_pixmap, self.playback_label))
         if self.playback_fullscreen_viewer.isVisible():
             self.playback_fullscreen_viewer.set_pixmap(self._last_playback_pixmap)
-        self._update_action_states()
+
+    @pyqtSlot(object)
+    def _on_live_detected_frame_ready(self, payload) -> None:
+        if payload is None:
+            return
+
+        frame = payload
+        ts_text = None
+        record_meta = None
+
+        if isinstance(payload, dict):
+            frame = payload.get("frame")
+            ts_text = payload.get("ts_text")
+            record_meta = payload.get("record_meta")
+        elif isinstance(payload, tuple) and len(payload) == 2:
+            frame, ts_text = payload
+
+        if frame is None:
+            return
+
+        # 丢弃旧会话的迟到异步帧，避免停止摄像头后残留帧回刷界面。
+        payload_session_id = None
+        if isinstance(record_meta, dict):
+            payload_session_id = record_meta.get("live_session_id")
+        if payload_session_id is not None and payload_session_id != self._live_session_id:
+            return
+        if self.capture_service is None or not self.timer.isActive():
+            return
+
+        frame_for_display = frame.copy()
+        if ts_text:
+            cv2.putText(frame_for_display, ts_text, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
+
+        self._last_live_pixmap = self._frame_to_pixmap(frame_for_display)
+        self.live_label.setPixmap(self._scale_for_label(self._last_live_pixmap, self.live_label))
+        if self.live_fullscreen_viewer.isVisible():
+            self.live_fullscreen_viewer.set_pixmap(self._last_live_pixmap)
+
+        # 录制复用检测后的帧，避免重复推理与模型并发访问。
+        if self.recorder.is_recording and isinstance(record_meta, dict) and record_meta.get("should_record"):
+            out_w = int(record_meta.get("output_width", frame_for_display.shape[1]))
+            out_h = int(record_meta.get("output_height", frame_for_display.shape[0]))
+            out_fps = int(record_meta.get("output_fps", max(1, int(self._target_fps or 1))))
+            status_tick = float(record_meta.get("status_tick", perf_counter()))
+
+            new_file = self.recorder.write(
+                frame_for_display,
+                output_size=(out_w, out_h),
+                output_fps=out_fps,
+            )
+
+            recorder_status = self.recorder.pop_status_message()
+            if recorder_status:
+                self._set_status(recorder_status)
+            elif new_file is not None:
+                self._set_status(f"分段{self.recorder.segment_index}创建成功: {new_file}")
+            elif status_tick - self._status_last_tick >= 0.5:
+                self._refresh_status_label()
+                self._status_last_tick = status_tick
 
     def seek_playback_relative(self, delta_seconds: int) -> None:
         if self.playback_service.cap is None:
@@ -900,6 +1282,7 @@ class VideoSystemWindow(QMainWindow):
 
     def toggle_playback_detection(self, enabled: bool) -> None:
         self.playback_detect_enabled = enabled
+        self.playback_detect_worker.set_enabled(enabled)
         self._set_status("回放检测已开启" if enabled else "回放检测已关闭")
 
     def export_detected_video(self) -> None:
@@ -939,7 +1322,7 @@ class VideoSystemWindow(QMainWindow):
         yolo_name = self.yolo_model_combo.currentText().strip()
         ok_model, model_msg = self.detector.set_mode(mode, yolo_model_name=yolo_name)
         if not ok_model:
-            QMessageBox.warning(self, "模型提示", f"当前模型应用失败，已按可用模式导出。\n{model_msg}")
+            self._show_message_box(QMessageBox.Warning, "模型提示", f"当前模型应用失败，已按可用模式导出。\n{model_msg}")
         self._set_status(f"导出使用模型: {self.detector.mode}")
 
         cap = cv2.VideoCapture(input_path)
@@ -947,59 +1330,101 @@ class VideoSystemWindow(QMainWindow):
             QMessageBox.critical(self, "错误", f"无法打开视频文件: {input_path}")
             return
 
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-
-        ext = Path(output_path).suffix.lower()
-        if ext == ".avi":
-            fourcc = cv2.VideoWriter_fourcc(*"XVID")
-        else:
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-
-        writer = cv2.VideoWriter(output_path, fourcc, target_fps, (target_width, target_height))
-        if not writer.isOpened():
-            cap.release()
-            QMessageBox.critical(self, "错误", f"无法创建输出文件: {output_path}")
-            return
-
-        progress = QProgressDialog("正在导出检测结果...", "取消", 0, max(frame_count, 1), self)
-        progress.setWindowTitle("离线检测导出")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-
-        processed = 0
+        writer = None
+        progress = None
         cancelled = False
-        self._set_status(
-            f"开始离线检测导出: {target_width}x{target_height} @ {target_fps:.1f}FPS, 模式={self.detector.mode}"
+        export_committed = False
+        output_path_obj = Path(output_path)
+        tmp_output_path = output_path_obj.with_name(
+            f"{output_path_obj.stem}.tmp{output_path_obj.suffix}"
         )
 
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
+        try:
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-            detected_frame = self.detector.draw_detections(frame, self.detector.detect(frame))
-            detected_frame = cv2.resize(detected_frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
-            writer.write(detected_frame)
+            ext = output_path_obj.suffix.lower()
+            if ext == ".avi":
+                fourcc = cv2.VideoWriter_fourcc(*"XVID")
+            else:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 
-            processed += 1
-            progress.setValue(min(processed, max(frame_count, 1)))
-            QApplication.processEvents()
-            if progress.wasCanceled():
-                cancelled = True
-                break
+            writer = cv2.VideoWriter(str(tmp_output_path), fourcc, target_fps, (target_width, target_height))
+            if not writer.isOpened():
+                QMessageBox.critical(self, "错误", f"无法创建输出文件: {output_path}")
+                return
 
-        progress.close()
-        cap.release()
-        writer.release()
+            progress = QProgressDialog("正在导出检测结果...", "取消", 0, max(frame_count, 1), self)
+            progress.setWindowTitle("离线检测导出")
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            self._prepare_progress_dialog(progress)
+
+            processed = 0
+            self._set_status(
+                f"开始离线检测导出: {target_width}x{target_height} @ {target_fps:.1f}FPS, 模式={self.detector.mode}"
+            )
+
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+
+                detected_frame = self.detector.draw_detections(frame, self.detector.detect(frame))
+                detected_frame = cv2.resize(detected_frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
+                writer.write(detected_frame)
+
+                processed += 1
+                progress.setValue(min(processed, max(frame_count, 1)))
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    cancelled = True
+                    break
+        except Exception as e:
+            self._set_status("检测结果导出失败")
+            QMessageBox.critical(self, "错误", f"导出检测结果失败: {e}")
+            return
+        finally:
+            if progress is not None:
+                try:
+                    progress.close()
+                except Exception:
+                    pass
+            try:
+                cap.release()
+            except Exception:
+                pass
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
 
         if cancelled:
+            try:
+                if tmp_output_path.exists():
+                    tmp_output_path.unlink()
+            except Exception:
+                pass
             self._set_status("检测结果导出已取消")
-            QMessageBox.information(self, "提示", "检测结果导出已取消")
+            self._show_message_box(QMessageBox.Information, "提示", "检测结果导出已取消")
+            return
+
+        try:
+            os.replace(str(tmp_output_path), str(output_path_obj))
+            export_committed = True
+        except Exception as e:
+            try:
+                if tmp_output_path.exists():
+                    tmp_output_path.unlink()
+            except Exception:
+                pass
+            self._set_status("检测结果导出失败")
+            QMessageBox.critical(self, "错误", f"导出结果提交失败: {e}")
             return
 
         self._set_status(f"检测结果导出成功: {output_path}")
-        QMessageBox.information(
-            self,
+        self._show_message_box(
+            QMessageBox.Information,
             "完成",
             (
                 f"检测结果导出成功:\n{output_path}\n\n"
@@ -1008,30 +1433,155 @@ class VideoSystemWindow(QMainWindow):
         )
 
     def convert_video(self) -> None:
+        if self.convert_thread is not None and self.convert_thread.isRunning():
+            self._show_message_box(QMessageBox.Information, "提示", "格式转换任务正在进行，请稍候。")
+            return
+
         input_path, _ = QFileDialog.getOpenFileName(self, "选择待转换文件", str(self.config.output_dir), "Video Files (*.mp4 *.avi *.mkv *.mov)")
         if not input_path:
             return
+        default_convert_name = f"converted_{timestamp_str()}.mp4"
         output_path, _ = QFileDialog.getSaveFileName(
             self,
             "保存转换后文件",
-            str(self.config.output_dir / "converted_output.mp4"),
+            str(self.config.output_dir / default_convert_name),
             "MP4 Files (*.mp4);;AVI Files (*.avi)",
         )
         if not output_path:
             return
 
-        try:
-            convert_video_format(Path(input_path), Path(output_path))
-            self._set_status(f"格式转换成功: {output_path}")
-        except Exception as e:
-            QMessageBox.critical(self, "转换失败", str(e))
+        self.convert_thread = QThread(self)
+        self.convert_worker = ConvertWorker(Path(input_path), Path(output_path))
+        self.convert_worker.moveToThread(self.convert_thread)
+
+        self.convert_thread.started.connect(self.convert_worker.run)
+        self.convert_worker.progress.connect(self._on_convert_progress)
+        self.convert_worker.finished.connect(self._on_convert_finished)
+        self.convert_worker.finished.connect(self.convert_thread.quit)
+        self.convert_worker.finished.connect(self.convert_worker.deleteLater)
+        self.convert_thread.finished.connect(self.convert_thread.deleteLater)
+
+        self.convert_progress_dialog = QProgressDialog("正在进行格式转换... 0%", "取消", 0, 100, self)
+        self.convert_progress_dialog.setWindowTitle("格式转换")
+        self.convert_progress_dialog.setWindowModality(Qt.WindowModal)
+        self.convert_progress_dialog.setMinimumDuration(0)
+        self.convert_progress_dialog.setValue(0)
+        self._prepare_progress_dialog(self.convert_progress_dialog)
+        self.convert_progress_dialog.canceled.connect(self.cancel_convert_video)
+
+        self.convert_btn.setEnabled(False)
+        self._set_status("格式转换中... 0%")
+        self.convert_thread.start()
+        self.convert_progress_dialog.show()
+
+    @pyqtSlot(int, str)
+    def _on_convert_progress(self, percent: int, message: str) -> None:
+        if self.convert_progress_dialog is not None:
+            try:
+                self.convert_progress_dialog.setValue(max(0, min(100, int(percent))))
+                self.convert_progress_dialog.setLabelText(message)
+            except Exception:
+                pass
+        self._set_status(message)
+
+    def cancel_convert_video(self) -> None:
+        if self.convert_worker is not None:
+            self.convert_worker.cancel()
+        self._set_status("正在取消格式转换...")
+
+    @pyqtSlot(bool, str)
+    def _on_convert_finished(self, ok: bool, message: str) -> None:
+        if self.convert_progress_dialog is not None:
+            try:
+                self.convert_progress_dialog.close()
+            except Exception:
+                pass
+            self.convert_progress_dialog = None
+
+        self.convert_btn.setEnabled(True)
+
+        if ok:
+            self._set_status(message)
+            self._show_message_box(QMessageBox.Information, "完成", message)
+        else:
+            self._set_status("格式转换失败或已取消")
+            self._show_message_box(QMessageBox.Warning, "提示", message)
+
+        self.convert_worker = None
+        self.convert_thread = None
 
     def closeEvent(self, event) -> None:
-        self.stop_camera()
-        self.stop_playback()
-        self.live_fullscreen_viewer.close()
-        self.playback_fullscreen_viewer.close()
-        super().closeEvent(event)
+        if self.convert_thread is not None and self.convert_thread.isRunning():
+            answer = self._show_message_box(
+                QMessageBox.Question,
+                "转换任务进行中",
+                "格式转换正在进行。\n选择“是”将取消转换并退出；选择“否”将继续等待，不关闭窗口。",
+                buttons=QMessageBox.Yes | QMessageBox.No,
+                default_button=QMessageBox.No,
+            )
+            if answer == QMessageBox.No:
+                event.ignore()
+                return
+
+            self.cancel_convert_video()
+            try:
+                self.convert_thread.quit()
+                if not self.convert_thread.wait(2000):
+                    self.convert_thread.terminate()
+                    self.convert_thread.wait(500)
+            except Exception:
+                pass
+
+        try:
+            try:
+                self.timer.stop()
+                self.playback_timer.stop()
+                self.playback_hover_hide_timer.stop()
+            except Exception:
+                pass
+
+            try:
+                self.recorder.stop()
+            except Exception:
+                pass
+
+            try:
+                self.playback_service.release()
+            except Exception:
+                pass
+
+            try:
+                if self.capture_service:
+                    self.capture_service.release()
+                    self.capture_service = None
+            except Exception:
+                pass
+
+            for thread in (self.playback_detect_thread, self.live_detect_thread):
+                try:
+                    if thread.isRunning():
+                        thread.quit()
+                        thread.wait(1200)
+                        if thread.isRunning():
+                            thread.terminate()
+                            thread.wait(500)
+                except Exception:
+                    pass
+
+            try:
+                if self.convert_progress_dialog is not None:
+                    self.convert_progress_dialog.close()
+                    self.convert_progress_dialog = None
+            except Exception:
+                pass
+
+            try:
+                self.live_fullscreen_viewer.close()
+                self.playback_fullscreen_viewer.close()
+            except Exception:
+                pass
+        finally:
+            super().closeEvent(event)
 
 
 def run() -> None:

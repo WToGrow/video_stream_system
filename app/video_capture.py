@@ -22,14 +22,18 @@ class VideoCaptureService:
 
     # 打开摄像头：优先 CAP_DSHOW，失败时自动回退到默认后端。
     def open(self) -> None:
-        self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-        if not self.cap.isOpened():
-            self.cap.release()
-            self.cap = cv2.VideoCapture(self.camera_index)
-        if not self.cap.isOpened():
-            raise RuntimeError("无法打开摄像头，请检查设备或权限。")
-        # 可按需启用参数设置（分辨率/FPS）
-        # self._apply_settings()
+        self.release()
+        try:
+            self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap.release()
+                self.cap = cv2.VideoCapture(self.camera_index)
+            if not self.cap.isOpened():
+                raise RuntimeError("无法打开摄像头，请检查设备或权限。")
+            self._apply_settings()
+        except Exception:
+            self.release()
+            raise
 
     # 将采集参数写入到当前摄像头句柄。
     def _apply_settings(self) -> None:
@@ -43,7 +47,11 @@ class VideoCaptureService:
     def read(self):
         if not self.cap:
             raise RuntimeError("摄像头未打开。")
-        return self.cap.read()
+        try:
+            return self.cap.read()
+        except Exception as e:
+            self.release()
+            raise RuntimeError(f"读取摄像头画面异常: {e}") from e
 
     # 获取摄像头当前生效的分辨率与帧率。
     def get_actual_settings(self) -> Tuple[int, int, int]:

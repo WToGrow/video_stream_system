@@ -18,15 +18,20 @@ class PlaybackService:
     # 打开本地视频并计算总时长。
     def open(self, file_path: Path) -> None:
         self.release()
-        self.cap = cv2.VideoCapture(str(file_path))
-        if not self.cap.isOpened():
-            raise RuntimeError(f"无法打开视频文件: {file_path}")
-        self.paused = False
-        self.current_file_path = file_path
+        try:
+            self.cap = cv2.VideoCapture(str(file_path))
+            if not self.cap.isOpened():
+                raise RuntimeError(f"无法打开视频文件: {file_path}")
 
-        fps = self.cap.get(cv2.CAP_PROP_FPS) or 25
-        total_frames = self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-        self._duration_seconds = float(total_frames / max(fps, 1))
+            self.paused = False
+            self.current_file_path = file_path
+
+            fps = self.cap.get(cv2.CAP_PROP_FPS) or 25
+            total_frames = self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+            self._duration_seconds = float(total_frames / max(fps, 1))
+        except Exception:
+            self.release()
+            raise
 
     # 切换回放暂停状态并返回当前状态。
     def toggle_pause(self) -> bool:
@@ -37,7 +42,11 @@ class PlaybackService:
     def read_frame(self):
         if not self.cap or self.paused:
             return False, None
-        return self.cap.read()
+        try:
+            return self.cap.read()
+        except Exception:
+            self.release()
+            return False, None
 
     # 跳转到指定秒数位置。
     def seek_seconds(self, seconds: int) -> None:

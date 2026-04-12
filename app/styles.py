@@ -169,4 +169,24 @@ QComboBox QAbstractItemView {
     border: 1px solid #6b7f9c;
 }
 QLabel#statusLabel { color: #9ec3ff; font-size: 12px; background-color: #0d1525; border: 1px solid #24354d; border-radius: 8px; padding: 7px 10px; }
+
+QMessageBox {
+    background-color: #f3f6fb;
+}
+QMessageBox QLabel {
+    color: #111111;
+    font-size: 13px;
+    font-weight: 600;
+}
+QMessageBox QPushButton {
+    color: #111111;
+    background-color: #e6ecf7;
+    border: 1px solid #9aa9c0;
+    border-radius: 6px;
+    padding: 6px 12px;
+    min-width: 72px;
+}
+QMessageBox QPushButton:hover {
+    background-color: #d8e2f3;
+}
 """
